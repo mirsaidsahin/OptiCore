@@ -197,6 +197,42 @@ function Network() {
   </div>`}<//>`;
 }
 
+/** Battery wear forecast: health over time with the trend line extended, and the dates it is expected to cross 80% and 70%. */
+function Forecast() {
+  const f = useRpc('battery.forecast');
+  return html`<${Card} title=${t('Pil ömrü tahmini', 'Battery life forecast')} icon="trend" sub=${t('sağlık = tam şarj kapasitesi / tasarım kapasitesi', 'health = full charge capacity / design capacity')}
+      actions=${html`<${Btn} size="sm" kind="ghost" icon="refresh" onClick=${() => call('battery.forecast', { refresh: true }).then(() => f.reload())} />`}>
+    <${Async} state=${f}>${(r) => {
+      if (!r.present) return null;
+      const dateOf = (d, below, over) => below ? t('zaten altında', 'already below') : over ? t('10 yıldan uzun', 'more than 10 years') : d ? date(d) : '–';
+      const c = r.chart;
+      // The measured line stops at the last reading; the trend line continues across the whole grid.
+      const actual = c ? c.actual.slice(0, c.actual.reduce((last, v, i) => (v != null ? i : last), -1) + 1) : [];
+      const lows = c ? [...c.measured.map((m) => m.health), ...(r.status !== 'collecting' ? c.trend.filter((v) => v != null) : [])] : [];
+      const lo = Math.max(0, Math.floor((Math.min(...lows, 100) - 5) / 10) * 10);
+      return html`<div class="col gap-l">
+        ${r.status === 'collecting' ? html`<${Banner} tone="info" icon="hourglass">${r.message}<//>` : html`<div class="grid c4">
+          <div class="card flat pad"><${Stat} label=${t('Şimdiki sağlık', 'Health now')} value=${num(r.currentHealth, 1)} unit="%" /></div>
+          <div class="card flat pad"><${Stat} label=${t('Yıllık kayıp', 'Loss per year')} value=${r.status === 'stable' ? t('Kararlı', 'Stable') : num(r.lossPerYear, 1)} unit=${r.status === 'stable' ? '' : t('puan', 'pts')}
+            sub=${r.status === 'stable' ? t('belirgin bir düşüş yok', 'no clear decline') : null} /></div>
+          <div class="card flat pad"><${Stat} label=${t('%80\'e inme tarihi', 'Reaches 80%')} value=${r.status === 'stable' ? '–' : dateOf(r.date80, r.below80, r.over10y80)} /></div>
+          <div class="card flat pad"><${Stat} label=${t('%70\'e inme tarihi', 'Reaches 70%')} value=${r.status === 'stable' ? '–' : dateOf(r.date70, r.below70, r.over10y70)} /></div>
+        </div>`}
+        ${c ? html`<${LineChart} series=${[
+            { label: t('Ölçülen sağlık', 'Measured health'), data: actual, color: '#34d399' },
+            ...(r.status !== 'collecting' ? [{ label: t('Eğilim', 'Trend'), data: c.trend, color: '#fbbf24' }] : []),
+          ]}
+          labels=${c.t.map((x) => date(x))} format=${(v) => num(v) + '%'} height=${190} min=${lo} max=${100} area=${false} />`
+          : html`<div class="small muted">${t('Grafik için en az iki ölçüm gerekir.', 'The chart needs at least two readings.')}</div>`}
+        <div class="small muted">${r.status !== 'collecting' ? r.message + ' ' : ''}${t(`${r.points} ölçüm, ${r.spanDays} gün`, `${r.points} readings over ${r.spanDays} days`)}
+          · ${t('kaynak', 'source')}: ${r.sources.opticore > 0 ? t('OptiCore kaydı', 'OptiCore record') + ` (${r.sources.opticore})` : ''}${r.sources.opticore > 0 && r.sources.windows > 0 ? ' + ' : ''}${r.sources.windows > 0 ? t('Windows pil raporu', 'Windows battery report') + ` (${r.sources.windows})` : ''}
+          ${!r.sources.windowsReport ? ' · ' + t('Windows pil raporu alınamadı', 'the Windows battery report was not available') : ''}</div>
+        <div class="tiny dim">${r.note}</div>
+      </div>`;
+    }}<//>
+  <//>`;
+}
+
 function Battery() {
   const battery = useRpc('system.battery', {}, { interval: 15000 });
   const history = useRpc('system.batteryHistory');
@@ -235,6 +271,7 @@ function Battery() {
           <div class="mt"><${Btn} size="sm" icon="sliders" onClick=${() => go('tweaks/power')}>${t('Güç ayarları', 'Power settings')}<//></div>
         <//>
       </div>
+      <${Forecast} />
       <${Card} title=${t('Kapasite geçmişi', 'Capacity history')} icon="trend" sub=${t('Windows pil raporundan', 'from the Windows battery report')}>
         ${history.data === undefined ? html`<${Loading} lines=${4} />`
           : history.data.length < 2 ? html`<${Empty} icon="trend" title=${t('Henüz yeterli geçmiş yok', 'Not enough history yet')} text=${t('Windows kapasite değişimini haftalık olarak kaydeder; birkaç hafta sonra burada bir eğilim görünür.', 'Windows records capacity changes weekly; a trend appears here after a few weeks.')} />`
@@ -283,14 +320,10 @@ export default function System({ sub }) {
   useEffect(() => { if (TABS.includes(sub)) setTab(sub); }, [sub]);
   const hardware = useRpc('system.hardware');
 
+  // The engine builds the report (serial numbers and MAC addresses are removed there, the same code the problem report uses).
   const exportReport = () => act(async () => {
-    const [hw, volumes, adapters, battery] = await Promise.all([call('system.hardware', { refresh: true }), call('system.volumes'), call('system.adapters'), call('system.battery')]);
-    const clean = JSON.parse(JSON.stringify({ generated: new Date().toISOString(), hardware: hw, volumes, adapters, battery }));
-    // Identifiers stay out of exported reports.
-    if (clean.hardware.computer) delete clean.hardware.computer.serial;
-    clean.hardware.disks.forEach((d) => delete d.serial);
-    clean.adapters.forEach((a) => delete a.mac);
-    return saveText(`opticore-system-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(clean, null, 2));
+    const report = await call('system.report', { refresh: true });
+    return saveText(`opticore-system-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(report, null, 2));
   }, t('Sistem raporu kaydedildi', 'System report saved'));
 
   return html`<${Page} title=${t('Sistem', 'System')}

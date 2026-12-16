@@ -283,6 +283,33 @@ public sealed partial class DiagnosticsService(JobManager jobs, ChangeJournal jo
         return new { results, simulated = scope.DryRun };
     }
 
+    /// <summary>Counts of app crashes, hangs, blue screens and unexpected shutdowns inside a time window, for the weekly report.</summary>
+    public sealed record StabilityCounts(bool Readable, int Crashes, int Hangs, int BlueScreens, int Unexpected, List<(string App, int Count)> TopApps);
+
+    private static bool LogReadable(string log)
+    {
+        try { using var reader = new EventLogReader(new EventLogQuery(log, PathType.LogName, "*[System[EventID=0]]")); reader.ReadEvent(); return true; }
+        catch { return false; }
+    }
+
+    public StabilityCounts Stability(DateTime fromUtc, DateTime toUtc)
+    {
+        if (!LogReadable("Application") || !LogReadable("System")) return new(false, 0, 0, 0, 0, []);
+        int days = (int)Math.Clamp(Math.Ceiling((DateTime.UtcNow - fromUtc).TotalDays) + 1, 1, 90);
+        var crashes = Crashes(days).Where(c => c.Time >= fromUtc && c.Time < toUtc).ToList();
+        int bsod = 0, unexpected = 0;
+        foreach (var e in Read("System", "*[System[Provider[@Name='Microsoft-Windows-WER-SystemErrorReporting'] and EventID=1001]]", 100))
+            using (e) if (e.TimeCreated?.ToUniversalTime() is DateTime t && t >= fromUtc && t < toUtc) bsod++;
+        foreach (var e in Read("System", $"*[System[(EventID=41 or EventID=6008) and {Since(days)}]]", 200))
+            using (e)
+            {
+                if (e.Id == 41 && e.ProviderName != "Microsoft-Windows-Kernel-Power") continue;
+                if (e.TimeCreated?.ToUniversalTime() is DateTime t && t >= fromUtc && t < toUtc) unexpected++;
+            }
+        var top = crashes.GroupBy(c => c.App, StringComparer.OrdinalIgnoreCase).OrderByDescending(g => g.Count()).Take(3).Select(g => (g.Key, g.Count())).ToList();
+        return new(true, crashes.Count(c => c.Kind == "crash"), crashes.Count(c => c.Kind == "hang"), bsod, unexpected, top);
+    }
+
     public IEnumerable<Finding> Findings()
     {
         var crashes = Crashes(14).GroupBy(c => c.App, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() >= 3).OrderByDescending(g => g.Count()).ToList();

@@ -5,6 +5,7 @@ import {
 } from './lib/core.js';
 import { Icon, Logo } from './lib/icons.js';
 import { Btn, Chip, Drawer, Empty, ErrorBox, FeedbackHost, JobBar, Loading, MenuHost, Modal } from './lib/ui.js';
+import { reportProblem } from './lib/support.js';
 
 export const ROUTES = [
   { id: 'dashboard', group: 'overview', icon: 'dashboard', title: ['Pano', 'Dashboard'], keys: 'home ana ekran' },
@@ -182,9 +183,30 @@ function UpdatePrompt({ release, onClose }) {
   <//>`;
 }
 
+/** Shown once after the app died unexpectedly (a crash record or a missing clean-exit marker exists). Nothing is uploaded. */
+function CrashPrompt({ onClose }) {
+  const dismiss = () => call('support.dismissCrashes').catch(() => {}).then(onClose);
+  const report = () => act(async () => {
+    await reportProblem();
+    await dismiss();
+  }, t('Rapor Masaüstünüze kaydedildi', 'The report was saved to your Desktop'));
+  return html`<${Modal} title=${t('OptiCore geçen sefer beklenmedik şekilde kapandı', 'OptiCore closed unexpectedly last time')} onClose=${dismiss}
+    footer=${html`
+      <${Btn} kind="ghost" onClick=${dismiss}>${t('Kapat', 'Close')}<//>
+      <${Btn} kind="primary" icon="bug" onClick=${report}>${t('Rapor oluştur', 'Create report')}<//>`}>
+    <div class="col">
+      <div class="small">${t('Sorunun düzeltilmesine yardım etmek isterseniz bir rapor oluşturabilirsiniz: günlükler, çökme kaydı ve donanım özeti tek bir zip dosyasına konur.',
+        'If you want to help get this fixed you can create a report: the logs, the crash record and a hardware summary are put into one zip file.')}</div>
+      <div class="small muted">${t('Rapor Masaüstünüze kaydedilir; kullanıcı adınız, profil klasörünüz, bilgisayar adınız ve seri numaraları dosyadan çıkarılır. OptiCore hiçbir şey göndermez: GitHub\'da açılan sorun sayfasına dosyayı kendiniz eklersiniz.',
+        'The report is saved to your Desktop; your user name, profile folder, computer name and serial numbers are removed from it. OptiCore sends nothing: you attach the file to the GitHub issue page that opens.')}</div>
+    </div>
+  <//>`;
+}
+
 function App() {
   const state = useStore(app);
   const [update, setUpdate] = useState(null);
+  const [crash, setCrash] = useState(false);
   const [route, setRoute] = useState(currentRoute());
   const [palette, setPalette] = useState(false);
   const [notices, setNotices] = useState(false);
@@ -226,6 +248,11 @@ function App() {
     return () => { alive = false; clearTimeout(timer); };
   }, []);
 
+  // Undismissed crash or unexpected-exit records from an earlier run (fatal ones only).
+  useEffect(() => {
+    call('support.crashes').then((r) => { if (r && r.pending > 0) setCrash(true); }).catch(() => {});
+  }, []);
+
   const info = state.info;
   return html`<div class=${cx('app', narrow && 'narrow')}>
     <${Sidebar} current=${active.id} narrow=${narrow} info=${info} />
@@ -255,7 +282,8 @@ function App() {
     </div>
     ${palette && html`<${Palette} onClose=${() => setPalette(false)} />`}
     ${notices && html`<${NoticeDrawer} onClose=${() => setNotices(false)} />`}
-    ${update && html`<${UpdatePrompt} release=${update} onClose=${() => setUpdate(null)} />`}
+    ${update && !crash && html`<${UpdatePrompt} release=${update} onClose=${() => setUpdate(null)} />`}
+    ${crash && html`<${CrashPrompt} onClose=${() => setCrash(false)} />`}
     <${FeedbackHost} />
     <${MenuHost} />
   </div>`;

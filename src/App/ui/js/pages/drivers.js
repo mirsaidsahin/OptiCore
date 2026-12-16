@@ -18,7 +18,16 @@ export default function Drivers() {
   const rows = useMemo(() => items.filter((d) => (tab === 'all' || (tab === 'problems' && d.errorCode) || (tab === 'old' && !d.microsoft && d.ageMonths > 36)
     || (tab === 'important' && !d.microsoft && important.includes((d.class || '').toUpperCase()))) && matches(d.device + ' ' + (d.provider || '') + ' ' + d.class, query)), [items, tab, query]);
 
-  const backup = () => act(async () => { const r = await job.run('drivers.backup'); backups.reload(); return r; }, (r) => t(`${r.drivers} sürücü yedeklendi (${bytes(r.bytes)})`, `${r.drivers} drivers backed up (${bytes(r.bytes)})`));
+  const backup = () => act(async () => {
+    const ok = await confirmDialog({
+      title: t('Sürücüler yedeklensin mi?', 'Back up the drivers?'),
+      body: t('Windows\'a eklenmiş tüm üçüncü taraf sürücüler OptiCore\'un veri klasörüne kopyalanır. Ekran kartı sürücüleri büyük olduğu için yedek birkaç GB tutabilir (örneğin 111 sürücü yaklaşık 4,7 GB) ve birkaç dakika sürebilir.',
+        'Every third-party driver added to Windows is copied to OptiCore\'s data folder. Graphics drivers are large, so a backup can take several GB (for example 111 drivers ≈ 4.7 GB) and a few minutes.'),
+      confirm: t('Yedekle', 'Back up'),
+    });
+    if (!ok) throw { code: 'CANCELLED' };
+    const r = await job.run('drivers.backup'); backups.reload(); return r;
+  }, (r) => t(`${r.drivers} sürücü yedeklendi (${bytes(r.bytes)})`, `${r.drivers} drivers backed up (${bytes(r.bytes)})`));
   const restore = (b) => confirmDialog({
     title: t('Yedekteki sürücüler yüklensin mi?', 'Install the drivers from this backup?'),
     body: t('Yedekteki her sürücü Windows sürücü deposuna eklenir ve eşleşen aygıtlara kurulur. Windows daha yeni bir sürüm kuruluysa onu korur.', 'Every driver in the backup is added to the Windows driver store and installed on matching devices. Windows keeps a newer version if one is installed.'),

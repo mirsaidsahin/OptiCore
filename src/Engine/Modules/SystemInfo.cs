@@ -2,6 +2,8 @@ using System.Globalization;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Xml.Linq;
 using OptiCore.Engine.Core;
 using OptiCore.Engine.Platform;
@@ -388,22 +390,44 @@ public sealed class SystemInfoService
             if (letter.ToString().Equals(systemLetter, StringComparison.OrdinalIgnoreCase)) disk.IsSystem = true;
         }
 
-        // SMART-style reliability counters: Windows only hands these to administrators.
-        var counters = Wmi.Query("SELECT DeviceId, Temperature, Wear, PowerOnHours, ReadErrorsTotal, WriteErrorsTotal, StartStopCycleCount FROM MSFT_StorageReliabilityCounter", scope, out var error);
-        if (error is null)
-            foreach (var row in counters)
-            {
-                var disk = disks.FirstOrDefault(d => d.Index.ToString(CultureInfo.InvariantCulture) == row.S("DeviceId"));
-                if (disk is null) continue;
-                disk.SmartAvailable = true;
-                if (row.Has("Temperature") && row.I("Temperature") is > 0 and < 120) disk.TemperatureC = row.I("Temperature");
-                if (row.Has("Wear")) disk.WearPercent = row.I("Wear");
-                if (row.Has("PowerOnHours")) disk.PowerOnHours = row.L("PowerOnHours");
-                if (row.Has("ReadErrorsTotal")) disk.ReadErrors = row.L("ReadErrorsTotal");
-                if (row.Has("WriteErrorsTotal")) disk.WriteErrors = row.L("WriteErrorsTotal");
-                if (row.Has("StartStopCycleCount")) disk.StartStopCycles = row.L("StartStopCycleCount");
-            }
+        // SMART-style reliability counters: Windows only hands these to administrators, and only through the
+        // physical disk's association (a plain SELECT on MSFT_StorageReliabilityCounter returns nothing).
+        if (Elevation.IsElevated) ReadReliability(disks, scope);
         return [.. disks.OrderBy(d => d.Index)];
+    }
+
+    private static void ReadReliability(List<DiskInfo> disks, string scope)
+    {
+        try
+        {
+            using var searcher = new System.Management.ManagementObjectSearcher(new System.Management.ManagementScope(@"\\.\" + scope),
+                new System.Management.ObjectQuery("SELECT * FROM MSFT_PhysicalDisk"));
+            foreach (System.Management.ManagementObject pd in searcher.Get())
+            {
+                using (pd)
+                {
+                    if (!int.TryParse(Convert.ToString(pd["DeviceId"], CultureInfo.InvariantCulture), out int index)) continue;
+                    var disk = disks.FirstOrDefault(d => d.Index == index);
+                    if (disk is null) continue;
+                    foreach (System.Management.ManagementObject rc in pd.GetRelated("MSFT_StorageReliabilityCounter"))
+                    {
+                        using (rc)
+                        {
+                            disk.SmartAvailable = true;
+                            if (Num(rc["Temperature"]) is long t and > 0 and < 120) disk.TemperatureC = (int)t;
+                            if (Num(rc["Wear"]) is long w) disk.WearPercent = (int)w;
+                            if (Num(rc["PowerOnHours"]) is long h) disk.PowerOnHours = h;
+                            if (Num(rc["ReadErrorsTotal"]) is long re) disk.ReadErrors = re;
+                            if (Num(rc["WriteErrorsTotal"]) is long we) disk.WriteErrors = we;
+                            if (Num(rc["StartStopCycleCount"]) is long ss) disk.StartStopCycles = ss;
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception e) { Log.Warn("disks: reliability counters", e); }
+
+        static long? Num(object? v) => v is null ? null : Convert.ToInt64(v, CultureInfo.InvariantCulture);
     }
 
     // ------------------------------------------------------------------ cheap, always fresh
@@ -540,8 +564,44 @@ public sealed class SystemInfoService
         return result;
     }
 
+    /// <summary>
+    /// The system summary the System page exports and the problem report includes. Identifiers
+    /// (serial numbers, MAC addresses) never leave the machine through it.
+    /// </summary>
+    public JsonNode Report(bool refresh)
+    {
+        var root = new JsonObject
+        {
+            ["generated"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
+            ["hardware"] = JsonSerializer.SerializeToNode(Hardware(refresh), Json.Rpc),
+            ["volumes"] = JsonSerializer.SerializeToNode(Volumes(), Json.Rpc),
+            ["adapters"] = JsonSerializer.SerializeToNode(Adapters(), Json.Rpc),
+            ["battery"] = JsonSerializer.SerializeToNode(Battery(), Json.Rpc),
+        };
+        StripIdentifiers(root);
+        return root;
+    }
+
+    internal static void StripIdentifiers(JsonNode? node)
+    {
+        switch (node)
+        {
+            case JsonObject o:
+                foreach (var key in o.Select(kv => kv.Key).ToList())
+                {
+                    if (key.Equals("serial", StringComparison.OrdinalIgnoreCase) || key.Equals("serialNumber", StringComparison.OrdinalIgnoreCase) || key.Equals("mac", StringComparison.OrdinalIgnoreCase)) o.Remove(key);
+                    else StripIdentifiers(o[key]);
+                }
+                break;
+            case JsonArray a:
+                foreach (var item in a) StripIdentifiers(item);
+                break;
+        }
+    }
+
     public void Register(RpcRouter rpc)
     {
+        rpc.On("system.report", c => Report(c.Bool("refresh")));
         rpc.On("system.hardware", c => Hardware(c.Bool("refresh")));
         rpc.On("system.volumes", _ => { Hardware(); return Volumes(); });
         rpc.On("system.adapters", _ => Adapters());

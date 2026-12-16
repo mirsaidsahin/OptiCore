@@ -31,6 +31,7 @@ function describe(e) {
 
 function SetDetails({ id, onClose, onChanged }) {
   const d = useRpc('backup.verify', { id }, { deps: [id] });
+  const [shown, setShown] = useState(null);
   const revert = (entries) => confirmDialog({
     title: entries ? t('Bu değişiklik geri alınsın mı?', 'Undo this change?') : t('Bu işlemin tamamı geri alınsın mı?', 'Undo this whole action?'),
     body: t('Kayıtlı önceki değerler birebir geri yüklenir.', 'The recorded previous values are restored exactly.'), confirm: t('Geri al', 'Undo'),
@@ -57,9 +58,14 @@ function SetDetails({ id, onClose, onChanged }) {
               <div class="row gap-s wrap"><${Chip}>${e.kind}<//><${Chip} tone=${tone}>${t(tr, en)}<//>${e.error === 'ELEVATION_REQUIRED' && html`<${Chip} tone="warn" icon="shield">${t('Yönetici gerekti', 'Needed admin')}<//>`}</div>
               <div class="mono wrap-any mt-s">${e.target}</div>
               <div class="mono dim wrap-any">${describe(e)}</div>
-              ${e.error && e.error !== 'ELEVATION_REQUIRED' && html`<div class="tiny bad">${e.error}</div>`}
+              ${e.blocked && html`<div class="row gap-s wrap mt-s"><${Chip} tone="bad" icon="shield">${t('İmzasız kayıt — güvenlik nedeniyle yönetici olarak geri alınamaz', 'Unsigned entry — cannot be undone as administrator for safety')}<//>
+                <${Btn} size="sm" kind="ghost" onClick=${() => setShown(shown === e.index ? null : e.index)}>${t('Tam değişikliği göster', 'View the exact change')}<//></div>
+                <div class="tiny dim mt-s">${t('Bu kayıt yönetici yetkisiyle yazılmadığı için kimin oluşturduğu doğrulanamıyor. Yönetici olarak geri almak, sahte bir kaydın sistem ayarlarını değiştirmesine yol açabilir. Standart kullanıcı olarak açıp geri alabilir ya da değişikliği elle inceleyebilirsiniz.',
+                  'This entry was not written with administrator rights, so who created it cannot be verified. Undoing it as administrator could let a forged entry change system settings. You can restart OptiCore as a standard user to undo it, or review the change by hand.')}</div>
+                ${shown === e.index && html`<pre class="mono wrap-any tiny" style=${{ whiteSpace: 'pre-wrap' }}>${JSON.stringify({ kind: e.kind, target: e.target, before: e.before, after: e.after }, null, 2)}</pre>`}`}
+              ${e.error && e.error !== 'ELEVATION_REQUIRED' && e.error !== 'UNSIGNED_ENTRY' && html`<div class="tiny bad">${e.error}</div>`}
             </div>
-            ${e.applied && e.reversible && !e.reverted && html`<${Btn} size="sm" kind="ghost" icon="undo" title=${t('Yalnızca bunu geri al', 'Undo only this')} onClick=${() => revert([e.index])} />`}
+            ${e.applied && e.reversible && !e.reverted && !e.blocked && html`<${Btn} size="sm" kind="ghost" icon="undo" title=${t('Yalnızca bunu geri al', 'Undo only this')} onClick=${() => revert([e.index])} />`}
           </div>`;
         })}
       </div>
@@ -131,6 +137,7 @@ function RestorePoints() {
       <${Btn} kind="ghost" icon="cog" onClick=${() => act(() => call('backup.openSystemProtection'))}>${t('Sistem Koruması ayarları', 'System Protection settings')}<//>
     </div>
     <${Async} state=${points}>${(r) => html`
+      ${r.protectionOff && html`<div class="mt"><${Banner} tone="warn">${t('Sistem Koruması bu bilgisayarda kapalı: Windows geri yükleme noktası oluşturamaz ve sistemi eski bir hâline döndüremez. "Sistem Koruması ayarları" düğmesinden C: sürücüsü için açabilirsiniz (genellikle diskin %3–5\'i yeterlidir).', 'System Protection is off on this PC: Windows cannot create restore points or roll the system back. Turn it on for drive C: with "System Protection settings" (3–5% of the disk is usually enough).')}<//></div>`}
       ${r.denied && html`<${ElevationHint}>${t('Geri yükleme noktalarını listelemek ve oluşturmak yönetici yetkisi ister.', 'Listing and creating restore points needs administrator rights.')}<//>`}
       ${!r.denied && html`<div class="card">${r.points.length === 0
         ? html`<${Empty} icon="history" title=${t('Geri yükleme noktası yok', 'No restore points')} text=${t('Sistem Koruması kapalı olabilir.', 'System Protection may be turned off.')} />`

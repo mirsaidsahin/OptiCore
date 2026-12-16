@@ -21,8 +21,10 @@ public sealed class BackupService(ChangeJournal journal, TweakService tweaks, Se
     private object Verify(string id)
     {
         var set = journal.Get(id) ?? throw RpcException.NotFound("Change set not found");
+        byte[]? key = journal.Signer.IsElevated ? journal.Signer.GetKey() : null;
         var entries = set.Entries.Select((e, index) =>
         {
+            var (trust, blocked) = journal.TrustOf(e, key);
             string status = "n/a";
             string? live = null;
             if (e.Applied && !e.Reverted)
@@ -59,7 +61,8 @@ public sealed class BackupService(ChangeJournal journal, TweakService tweaks, Se
             else if (e.Reverted) status = "undone";
             else if (e.Error is not null) status = "failed";
             else if (set.Simulated) status = "simulated";
-            return new { index, e.Kind, e.Target, e.Before, e.After, e.Reversible, e.Applied, e.Reverted, e.Error, status, live };
+            // Elevated reverts of machine-wide entries need a valid signature (see JournalTrust); the UI marks the ones that would be refused.
+            return new { index, e.Kind, e.Target, e.Before, e.After, e.Reversible, e.Applied, e.Reverted, e.Error, status, live, trust, blocked = blocked && e.Applied && e.Reversible && !e.Reverted };
         }).ToList();
         return new
         {
@@ -94,6 +97,7 @@ public sealed class BackupService(ChangeJournal journal, TweakService tweaks, Se
         {
             denied = error == "denied" || (error is not null && !Elevation.IsElevated),
             unavailable = error is not null && Elevation.IsElevated,
+            protectionOff = SystemProtectionOn() == false,
             points = rows.Select(r => new
             {
                 id = r.I("SequenceNumber"), description = r.S("Description"), time = r.Date("CreationTime"),
@@ -102,18 +106,55 @@ public sealed class BackupService(ChangeJournal journal, TweakService tweaks, Se
         };
     }
 
+    private static readonly string ProtectionOffMessage = Loc.S(
+        "Sistem Koruması bu bilgisayarda kapalı, bu yüzden geri yükleme noktası oluşturulamıyor. \"Sistem Koruması ayarları\" düğmesiyle Windows ayarını açıp C: sürücüsü için korumayı etkinleştirebilirsiniz.",
+        "System Protection is turned off on this PC, so a restore point cannot be created. Use \"System Protection settings\" to turn it on for drive C: in Windows' settings.");
+
+    /// <summary>
+    /// Whether System Protection covers the system drive: Windows lists protected volumes under SPP\Clients.
+    /// Null when it cannot be told (key unreadable).
+    /// </summary>
+    internal static bool? SystemProtectionOn()
+    {
+        try
+        {
+            using var key = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64)
+                .OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\SPP\Clients");
+            if (key is null) return false;
+            string drive = Paths.SystemDrive[..1].ToUpperInvariant();
+            return ProtectionCovers(key.GetValueNames().Select(n => key.GetValue(n)).SelectMany(v => v as string[] ?? (v is string s ? [s] : [])), drive);
+        }
+        catch (System.Security.SecurityException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
+    }
+
+    /// <summary>SPP\Clients entries look like <c>\\?\Volume{guid}\:(C%3A)</c>.</summary>
+    internal static bool ProtectionCovers(IEnumerable<string> entries, string driveLetter) =>
+        entries.Any(e => e.Contains($"({driveLetter}%3A)", StringComparison.OrdinalIgnoreCase));
+
     private object CreateRestorePoint(string description)
     {
         Elevation.Require();
         if (journal.DryRun) return new { created = false, simulated = true, skipped = false };
+        if (SystemProtectionOn() == false) throw RpcException.Failed(ProtectionOffMessage);
         int before = Wmi.Query("SELECT SequenceNumber FROM SystemRestore", @"root\default").Select(r => r.I("SequenceNumber")).DefaultIfEmpty(0).Max();
-        using var cls = new ManagementClass(new ManagementScope(@"\\.\root\default"), new ManagementPath("SystemRestore"), null);
-        using var args = cls.GetMethodParameters("CreateRestorePoint");
-        args["Description"] = description;
-        args["RestorePointType"] = 12; // MODIFY_SETTINGS
-        args["EventType"] = 100;       // BEGIN_SYSTEM_CHANGE
-        using var result = cls.InvokeMethod("CreateRestorePoint", args, null);
-        int code = Convert.ToInt32(result["ReturnValue"]);
+        int code;
+        try
+        {
+            using var cls = new ManagementClass(new ManagementScope(@"\\.\root\default"), new ManagementPath("SystemRestore"), null);
+            using var args = cls.GetMethodParameters("CreateRestorePoint");
+            args["Description"] = description;
+            args["RestorePointType"] = 12; // MODIFY_SETTINGS
+            args["EventType"] = 100;       // BEGIN_SYSTEM_CHANGE
+            using var result = cls.InvokeMethod("CreateRestorePoint", args, null);
+            code = Convert.ToInt32(result["ReturnValue"]);
+        }
+        catch (Exception e) when (e is ManagementException or System.Runtime.InteropServices.COMException or UnauthorizedAccessException)
+        {
+            Log.Warn("backup: restore point", e);
+            string detail = string.IsNullOrWhiteSpace(e.Message) ? $"{e.GetType().Name} 0x{e.HResult:X8}" : e.Message.Trim();
+            throw RpcException.Failed(Loc.S("Windows geri yükleme noktasını oluşturmadı: ", "Windows did not create the restore point: ") + detail);
+        }
         if (code == 1058) throw RpcException.Failed(Loc.S("Sistem Koruması bu bilgisayarda kapalı. Windows'ta \"Geri yükleme noktası oluştur\" penceresinden açabilirsiniz.", "System Protection is turned off on this PC. You can turn it on in Windows' \"Create a restore point\" dialog."));
         if (code != 0) throw RpcException.Failed(Loc.S("Geri yükleme noktası oluşturulamadı (kod {0}).", "The restore point could not be created (code {0}).").Replace("{0}", code.ToString()));
         int after = Wmi.Query("SELECT SequenceNumber FROM SystemRestore", @"root\default").Select(r => r.I("SequenceNumber")).DefaultIfEmpty(0).Max();

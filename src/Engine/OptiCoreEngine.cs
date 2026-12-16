@@ -51,6 +51,9 @@ public sealed partial class OptiCoreEngine : IDisposable
     public BenchmarkService Benchmark { get; }
     public AutomationService Automation { get; }
     public ToolsService Tools { get; }
+    public SupportService Support { get; }
+    public WeeklyReportService Reports { get; }
+    public BatteryForecastService BatteryForecast { get; }
     /// <summary>Full path of OptiCore.exe when running in the desktop shell (used for logon tasks and autostart).</summary>
     public string? AppExecutable { get; set; }
 
@@ -120,6 +123,14 @@ public sealed partial class OptiCoreEngine : IDisposable
         Tools = new ToolsService(Journal, Store, Apps, Startup, Drivers, Tweaks, SystemInfo, Jobs);
         Tools.Register(Rpc);
 
+        Support = new SupportService(Store, SystemInfo, Options);
+        Support.Register(Rpc);
+        Reports = new WeeklyReportService(Store, Insights, Diagnostics, Journal, Notices, Support.Crashes);
+        Reports.Register(Rpc);
+        BatteryForecast = new BatteryForecastService(Store);
+        BatteryForecast.Register(Rpc);
+        Insights.AddSource("battery", BatteryForecast.Findings, slow: true);
+
         Insights.AddSource("security", Security.Findings, slow: true);
         Insights.AddSource("privacy", Privacy.Findings, slow: true);
         Insights.AddSource("storage", Storage.Findings);
@@ -156,6 +167,8 @@ public sealed partial class OptiCoreEngine : IDisposable
         Gaming.Start();
         Automation.Start();
         Updates.Start();
+        BatteryForecast.Start();
+        if (Options.Host == "desktop") Reports.Start();
         StartModules();
         // The dashboard starts with the quick checks; the slow ones (security, drivers, event logs) follow in the background.
         if (Options.Host == "desktop")

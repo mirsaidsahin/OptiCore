@@ -1,11 +1,11 @@
 // Performance Intelligence: findings with evidence, live diagnosis, history and before/after.
 import {
-  html, useState, useEffect, useRpc, useJob, call, act, t, cx, go, num, pct, bytes, ghz, temp, ms, dateTime, clock, duration, toast,
+  html, useState, useEffect, useRpc, useJob, call, act, t, cx, go, num, pct, bytes, ghz, temp, ms, date, dateTime, clock, duration, ago, toast,
 } from '../lib/core.js';
-import { Page, Card, Tabs, Btn, Chip, Bar, Banner, Empty, Loading, JobBar, Icon, Stat, Async, Switch, Check } from '../lib/ui.js';
+import { Page, Card, Tabs, Btn, Chip, Bar, Banner, Empty, Loading, JobBar, Icon, Stat, KV, Async, Switch, Check, Select } from '../lib/ui.js';
 import { Ring, LineChart, BarList } from '../lib/charts.js';
 
-const TABS = ['findings', 'live', 'history', 'compare'];
+const TABS = ['findings', 'live', 'history', 'compare', 'weekly'];
 const SEV_ICON = { critical: 'alert', warning: 'alert', info: 'info', good: 'check' };
 const SEV_LABEL = { critical: ['Kritik', 'Critical'], warning: ['Uyarı', 'Warning'], info: ['Bilgi', 'Info'], good: ['İyi', 'Good'] };
 const SEV_TONE = { critical: 'bad', warning: 'warn', info: 'info', good: 'good' };
@@ -246,9 +246,112 @@ function Compare() {
   </div>`;
 }
 
+// ---------------------------------------------------------------- weekly report
+const NoData = ({ text }) => html`<div class="small muted">${text || t('Bu hafta için veri yok.', 'No data for this week.')}</div>`;
+
+/** Change against the previous week; `worseUp` says whether a rise is bad (CPU, boot time) or good (health score). */
+function Delta({ now, prev, digits = 0, unit = '', worseUp = true }) {
+  if (now == null || prev == null) return html`<span class="dim">${t('önceki hafta yok', 'no previous week')}</span>`;
+  const d = now - prev;
+  if (Math.abs(d) < Math.pow(10, -digits) / 2) return html`<span class="dim">${t('değişmedi', 'unchanged')}</span>`;
+  const bad = worseUp ? d > 0 : d < 0;
+  return html`<span class=${bad ? 'bad' : 'good'}>${d > 0 ? '+' : '−'}${num(Math.abs(d), digits)}${unit} ${t('geçen haftaya göre', 'vs last week')}</span>`;
+}
+
+function WeeklyBody({ r }) {
+  const u = r.usage, h = r.health, b = r.boot, st = r.stability;
+  return html`<div class="col gap-l">
+    ${r.partial && html`<${Banner} tone="info" icon="clock">${t('Bu hafta henüz bitmedi; rapor şu ana kadarki veriyi kapsıyor.', 'This week is not over yet; the report covers the data up to now.')}<//>`}
+    <div class="grid c4">
+      <div class="card pad">${u.hasData
+        ? html`<${Stat} label=${t('Ortalama işlemci', 'Average CPU')} value=${num(u.avgCpu, 1)} unit="%" sub=${html`<${Delta} now=${u.avgCpu} prev=${u.prevAvgCpu} digits=${1} />`} />`
+        : html`<${Stat} label=${t('Ortalama işlemci', 'Average CPU')} value="–" sub=${t('ölçüm yok', 'no measurements')} />`}</div>
+      <div class="card pad">${u.hasData
+        ? html`<${Stat} label=${t('Ortalama bellek', 'Average memory')} value=${num(u.avgRam, 1)} unit="%" sub=${html`<${Delta} now=${u.avgRam} prev=${u.prevAvgRam} digits=${1} />`} />`
+        : html`<${Stat} label=${t('Ortalama bellek', 'Average memory')} value="–" sub=${t('ölçüm yok', 'no measurements')} />`}</div>
+      <div class="card pad">${h.hasData
+        ? html`<${Stat} label=${t('Sağlık puanı', 'Health score')} value=${num(h.now)} sub=${html`<${Delta} now=${h.now} prev=${h.previous} worseUp=${false} />`} />`
+        : html`<${Stat} label=${t('Sağlık puanı', 'Health score')} value="–" sub=${t('bu hafta tam analiz yapılmadı', 'no full analysis this week')} />`}</div>
+      <div class="card pad">${b.hasData
+        ? html`<${Stat} label=${t('Ortalama açılış süresi', 'Average boot time')} value=${num(b.avgSeconds, 1)} unit=${t('sn', 's')} sub=${html`<${Delta} now=${b.avgSeconds} prev=${b.prevAvgSeconds} digits=${1} />`} />`
+        : html`<${Stat} label=${t('Ortalama açılış süresi', 'Average boot time')} value="–" sub=${b.denied ? t('Windows açılış izini yalnızca yönetici okuyabilir', 'Windows only lets administrators read the boot trace') : t('bu hafta açılış kaydı yok', 'no boots recorded this week')} />`}</div>
+    </div>
+    ${u.hasData && html`<div class="tiny dim">${t(`${num(u.minutes)} dakikalık ölçüme dayanır · en yüksek işlemci anı %${num(u.peakCpu)}`, `Based on ${num(u.minutes)} minutes of measurements · CPU peaked at ${num(u.peakCpu)}%`)}${u.maxTemp != null ? ' · ' + t('en yüksek sıcaklık ', 'peak temperature ') + temp(u.maxTemp) : ''}</div>`}
+
+    <div class="grid c2">
+      <${Card} title=${t('En çok kaynak kullanan 5 uygulama', 'Top 5 resource-heavy apps')} icon="activity" sub=${t('işlemci süresine göre', 'by processor time')}>
+        ${r.apps.hasData ? html`<${BarList} items=${r.apps.top.map((a) => ({ label: a.name, value: a.cpuSeconds, right: `${duration(a.cpuSeconds)} · ${num(a.avgMemoryMb)} MB` }))} />` : html`<${NoData} text=${t('Uygulama kullanım kaydı yok.', 'No per-app usage was recorded.')} />`}
+      <//>
+      <${Card} title=${t('Boş disk alanı', 'Free disk space')} icon="disk">
+        ${r.disk.hasData ? html`<div class="col" style=${{ gap: '10px' }}>${r.disk.drives.map((d) => html`<div key=${d.letter} class="row small">
+          <b>${d.letter}:</b><span class="muted">${bytes(d.freeBytes)} ${t('boş / ', 'free of ')}${bytes(d.totalBytes)}</span>
+          <span class=${cx('sp num', d.freeChangeBytes < 0 ? 'bad' : 'good')}>${d.freeChangeBytes < 0 ? '−' : '+'}${bytes(Math.abs(d.freeChangeBytes))}</span></div>`)}</div>` : html`<${NoData} text=${t('Bu hafta için disk ölçümü yok.', 'No disk measurements this week.')} />`}
+      <//>
+      <${Card} title=${t('Çökmeler ve mavi ekranlar', 'Crashes and blue screens')} icon="heart">
+        ${st.hasData ? html`<${KV} rows=${[
+          [t('Uygulama çökmesi', 'App crashes'), num(st.appCrashes)], [t('Yanıt vermeyen uygulama', 'App hangs'), num(st.appHangs)],
+          [t('Mavi ekran', 'Blue screens'), num(st.blueScreens)], [t('Beklenmedik kapanma', 'Unexpected shutdowns'), num(st.unexpectedShutdowns)],
+          [t('En çok çöken', 'Crashed most'), st.topApps.length ? st.topApps.join(', ') : null],
+          [t('OptiCore çökmesi', 'OptiCore crashes'), num(st.opticoreCrashes)],
+        ]} />` : html`<${NoData} text=${t('Windows olay günlüğü okunamadı; sayılar bilinmiyor (0 değil).', 'Windows\' event log could not be read; the numbers are unknown (not zero).')} />`}
+      <//>
+      <${Card} title=${t('OptiCore\'un yaptıkları', 'What OptiCore did')} icon="history">
+        ${r.actions.hasData ? html`<div class="col" style=${{ gap: '6px' }}>
+          <div class="small muted">${t(`${r.actions.count} işlem`, `${r.actions.count} action(s)`)}${r.actions.bytesFreed > 0 ? ' · ' + bytes(r.actions.bytesFreed) + t(' temizlendi', ' freed') : ''}</div>
+          ${r.actions.items.map((a, i) => html`<div key=${i} class="row small"><span class="grow ell">${a.title}</span>${a.undone && html`<${Chip}>${t('Geri alındı', 'Undone')}<//>`}<span class="dim tiny">${dateTime(a.time)}</span></div>`)}
+          <div><${Btn} size="sm" kind="ghost" onClick=${() => go('backup')}>${t('Geri Alma Merkezi', 'Undo Center')}<//></div>
+        </div>` : html`<${NoData} text=${t('Bu hafta OptiCore sisteminizde değişiklik yapmadı.', 'OptiCore made no changes to your system this week.')} />`}
+      <//>
+    </div>
+
+    <${Card} title=${t('Öneriler', 'Recommendations')} icon="bulb" sub=${t('Şu anki açık bulgulardan', 'from the findings that are open right now')}>
+      ${r.recommendations.length ? r.recommendations.map((x) => html`<div key=${x.id} class="item" style=${{ alignItems: 'flex-start' }}>
+        <div class="grow"><div class="t">${x.title}</div><div class="s">${x.detail}</div></div>
+        ${x.route && html`<${Btn} size="sm" onClick=${() => go(x.route)}>${t('Aç', 'Open')}<//>`}
+      </div>`) : html`<${NoData} text=${t('Şu an açık bir uyarı ya da kritik bulgu yok.', 'There are no open warnings or critical findings right now.')} />`}
+    <//>
+    <div class="tiny dim">${t('Bu rapor yalnızca OptiCore\'un bu bilgisayarda zaten tuttuğu verilerden hazırlanır; veri olmayan bölümlerde sayı uydurulmaz. Hiçbir şey gönderilmez.',
+      'This report is built only from data OptiCore already keeps on this PC; sections without data show no invented numbers. Nothing is sent anywhere.')}</div>
+  </div>`;
+}
+
+function Weekly({ initial }) {
+  const list = useRpc('reports.weekly.list');
+  const [id, setId] = useState(initial || null);
+  const items = list.data || [];
+  useEffect(() => { if (!id && items.length) setId(items[0].id); }, [items.length]);
+  const report = useRpc('reports.weekly.get', { id }, { enabled: !!id, deps: [id] });
+
+  const generate = (week) => act(async () => {
+    const r = await call('reports.weekly.generate', { week });
+    await list.reload();
+    setId(r.id);
+    if (id === r.id) report.reload();
+  }, t('Rapor hazırlandı', 'Report generated'));
+
+  return html`<div class="col gap-l">
+    <div class="card pad row wrap">
+      <${Icon} name="calendar" size="18" class="dim" />
+      <div class="grow" style=${{ minWidth: '260px' }}>
+        <div class="t b">${t('Haftalık rapor', 'Weekly report')}</div>
+        <div class="small muted">${t('Her yeni haftanın ilk açılışında geçen haftanın raporu otomatik hazırlanır.', 'On the first run of each new week the report for the week that just ended is prepared automatically.')}</div>
+      </div>
+      ${items.length > 0 && html`<${Select} value=${id || ''} onChange=${setId} options=${items.map((x) => ({ value: x.id, label: `${x.id} · ${date(x.from)} – ${date(x.to)}${x.partial ? ' *' : ''}` }))} />`}
+      <${Btn} icon="refresh" onClick=${() => generate('last')}>${t('Geçen haftayı oluştur', 'Generate last week')}<//>
+      <${Btn} kind="primary" icon="refresh" onClick=${() => generate('current')}>${t('Şimdi oluştur', 'Generate now')}<//>
+    </div>
+    ${list.data === undefined ? html`<${Loading} lines=${6} />` : items.length === 0
+      ? html`<div class="card"><${Empty} icon="calendar" title=${t('Henüz rapor yok', 'No report yet')} text=${t('"Şimdi oluştur" bu haftanın şu ana kadarki özetini hazırlar. OptiCore çalışmaya devam ettikçe veriler birikir.', '"Generate now" builds a summary of this week so far. Data accumulates while OptiCore keeps running.')} /></div>`
+      : html`<${Async} state=${report}>${(r) => html`
+        <div class="row gap-s wrap small muted"><${Chip} icon="calendar">${r.id}<//><span>${date(r.from)} – ${date(r.to)}</span><span>· ${t('hazırlandı', 'generated')} ${ago(r.generated)}</span></div>
+        <${WeeklyBody} r=${r} />`}<//>`}
+  </div>`;
+}
+
 export default function Insights({ sub }) {
-  const [tab, setTab] = useState(TABS.includes(sub) ? sub : 'findings');
-  useEffect(() => { if (TABS.includes(sub)) setTab(sub); }, [sub]);
+  const main = (sub || '').split('/')[0];
+  const [tab, setTab] = useState(TABS.includes(main) ? main : 'findings');
+  useEffect(() => { if (TABS.includes(main)) setTab(main); }, [main]);
   return html`<${Page} title=${t('Performans Zekâsı', 'Performance Intelligence')}
     desc=${t('OptiCore\'un merkezi: ölçer, sorunu kanıtıyla gösterir, ne yapılacağını ve bunun neyi değiştireceğini söyler.', 'The core of OptiCore: it measures, shows each problem with its evidence, and says what to do and what that will change.')}>
     <div class="mb"><${Tabs} value=${tab} onChange=${(id) => { setTab(id); go('insights/' + id); }} items=${[
@@ -256,7 +359,8 @@ export default function Insights({ sub }) {
       { id: 'live', label: t('Canlı teşhis', 'Live diagnosis'), icon: 'bolt' },
       { id: 'history', label: t('Geçmiş', 'History'), icon: 'trend' },
       { id: 'compare', label: t('Önce / Sonra', 'Before / After'), icon: 'scale' },
+      { id: 'weekly', label: t('Haftalık rapor', 'Weekly report'), icon: 'calendar' },
     ]} /></div>
-    ${tab === 'findings' ? html`<${Findings} />` : tab === 'live' ? html`<${Live} autostart=${sub === 'live'} />` : tab === 'history' ? html`<${History} />` : html`<${Compare} />`}
+    ${tab === 'findings' ? html`<${Findings} />` : tab === 'live' ? html`<${Live} autostart=${sub === 'live'} />` : tab === 'history' ? html`<${History} />` : tab === 'weekly' ? html`<${Weekly} initial=${/^\d{4}-W\d{2}$/.test((sub || '').split('/')[1] || '') ? sub.split('/')[1] : null} />` : html`<${Compare} />`}
   <//>`;
 }
