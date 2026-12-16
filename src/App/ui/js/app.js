@@ -13,6 +13,7 @@ export const ROUTES = [
   { id: 'system', group: 'overview', icon: 'monitor', title: ['Sistem', 'System'], keys: 'donanım cpu gpu ram anakart bios pil batarya hardware battery' },
   { id: 'cleanup', group: 'optimize', icon: 'sparkles', title: ['Akıllı Temizlik', 'Smart Cleanup'], keys: 'temp cache önbellek çöp geri dönüşüm duplicate yinelenen junk' },
   { id: 'startup', group: 'optimize', icon: 'power', title: ['Başlangıç', 'Startup'], keys: 'açılış boot servis hizmet zamanlanmış görev services tasks' },
+  { id: 'debloat', group: 'optimize', icon: 'trash', title: ['Debloat', 'Debloat'], keys: 'debloat bloatware copilot ai yapay zeka edge onedrive reklam ads telemetri telemetry temizle gereksiz' },
   { id: 'tweaks', group: 'optimize', icon: 'sliders', title: ['Windows Ayarları', 'Windows Tweaks'], keys: 'gizlilik telemetri güç planı privacy power plan visual effects dns' },
   { id: 'gaming', group: 'optimize', icon: 'gamepad', title: ['Oyun', 'Gaming'], keys: 'fps frametime oyun modu game mode ets2 fs25 steam overlay' },
   { id: 'overclock', group: 'optimize', icon: 'rocket', title: ['Hız Aşırtma', 'Overclocking'], keys: 'overclock oc hız aşırtma turbo boost xmp expo pbo afterburner xtu ryzen master voltaj' },
@@ -297,6 +298,8 @@ async function boot() {
     applyTheme();
     root.innerHTML = '';
     render(html`<${App} />`, root);
+    // Tweaks queued before an "as administrator" relaunch are applied now.
+    if (info.elevated && localStorage.getItem('opticore.pendingAdminTweaks')) import('./pages/tweaks.js').then((m) => m.applyPendingAdminTweaks()).catch(() => {});
   } catch (e) {
     root.innerHTML = '';
     render(html`<div class="boot"><${Logo} size=${56} /><div class="boot-name">OptiCore</div>

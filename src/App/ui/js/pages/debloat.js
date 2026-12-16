@@ -1,7 +1,8 @@
 // Debloat levels: Recommended, Strong, Full. Each level shows exactly which tweaks and apps it will change before it is applied,
 // makes a restore point first when Windows can, and records everything as ONE undo entry.
 import { html, useState, useRpc, useJob, act, t, num, confirmDialog, askElevation, go } from '../lib/core.js';
-import { Card, Btn, Chip, Check, Banner, Async, Modal, JobBar, AdminChip, Loading } from '../lib/ui.js';
+import { restartNotice, ExplorerRestartBanner } from './tweaks.js';
+import { Page, Card, Btn, Chip, Check, Banner, Async, Modal, JobBar, AdminChip, Loading, SimulationNote } from '../lib/ui.js';
 
 const TONE = { recommended: 'good', strong: 'info', full: 'warn' };
 const RISK = { safe: null, moderate: ['Dikkat', 'Moderate', 'warn'], advanced: ['İleri düzey', 'Advanced', 'bad'] };
@@ -41,7 +42,7 @@ function Preview({ levelId, onClose, onApplied }) {
     });
     if (!ok) return;
     const r = await act(() => job.run('debloat.apply', { level: levelId, includeXbox: xbox, newUsers, restorePoint: rp }));
-    if (r) { setResult(r); onApplied(); }
+    if (r) { setResult(r); onApplied(); if (!r.simulated && r.restart === 'explorer') restartNotice('explorer'); }
   };
 
   const adminBanner = d && needAdmin > 0 && !d.elevated && !d.simulated && html`<${Banner} tone="warn" icon="shield"
@@ -105,7 +106,16 @@ function Preview({ levelId, onClose, onApplied }) {
   <//>`;
 }
 
-export default function DebloatSection({ onChanged }) {
+// Its own page in the menu, so it is easy to find; the same card also stays at the top of Windows Tweaks.
+export default function DebloatPage() {
+  return html`<${Page} title=${t('Debloat', 'Debloat')}
+    desc=${t('Windows\'taki reklamları, yapay zekâ özelliklerini, gereksiz uygulamaları ve telemetriyi üç düzeyde temizler. Her şey tek tıkla geri alınabilir.', 'Removes ads, AI features, unneeded apps and telemetry from Windows in three levels. Everything can be undone in one click.')}
+    actions=${html`<${Btn} icon="sliders" kind="ghost" onClick=${() => go('tweaks')}>${t('Tek tek ayarlar', 'Individual tweaks')}<//>`}>
+    <div class="col" style=${{ gap: '14px' }}><${SimulationNote} /><${ExplorerRestartBanner} /><${DebloatSection} /></div>
+  <//>`;
+}
+
+export function DebloatSection({ onChanged }) {
   const lv = useRpc('debloat.levels');
   const [open, setOpen] = useState(null);
   return html`<${Card} title=${t('Debloat', 'Debloat')} icon="sparkles"

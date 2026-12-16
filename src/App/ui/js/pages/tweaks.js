@@ -1,7 +1,7 @@
 // Windows Tweaks: every setting states its evidence, risk, trade-off and the exact change it makes.
 import { html, useState, useEffect, useMemo, useRpc, call, act, t, cx, num, matches, confirmDialog, toast, go, app, useStore } from '../lib/core.js';
 import { Page, Card, Tabs, Btn, Chip, Search, Switch, Icon, Empty, Loading, Banner, Async, SimulationNote, AdminChip, openUrl } from '../lib/ui.js';
-import DebloatSection from './debloat.js';
+import { DebloatSection } from './debloat.js';
 
 const CATEGORIES = [
   ['privacy', 'Gizlilik', 'Privacy', 'eyeOff'], ['telemetry', 'Telemetri', 'Telemetry', 'activity'], ['performance', 'Performans', 'Performance', 'bolt'],
@@ -19,19 +19,84 @@ const EVIDENCE = {
 const RISK = { safe: ['Güvenli', 'Safe', 'good'], moderate: ['Dikkat', 'Moderate', 'warn'], advanced: ['İleri düzey', 'Advanced', 'bad'] };
 const RESTART = { explorer: ['Gezgin yeniden başlatılmalı', 'Explorer restart'], logoff: ['Oturum kapatıp açın', 'Sign out and in'], reboot: ['Yeniden başlatma gerekir', 'Needs a reboot'] };
 
-function restartNotice(restart) {
-  if (restart === 'explorer') {
-    confirmDialog({
-      title: t('Dosya Gezgini yeniden başlatılsın mı?', 'Restart File Explorer?'),
-      body: t('Değişikliğin görünmesi için Gezgin\'in yeniden başlaması gerekiyor. Görev çubuğu bir an kaybolup geri gelir; açık klasör pencereleri kapanır.', 'Explorer has to restart for the change to show. The taskbar disappears for a moment; open folder windows close.'),
-      confirm: t('Şimdi yeniden başlat', 'Restart now'), cancel: t('Sonra', 'Later'),
-    }).then((ok) => ok && act(() => call('tweaks.restartExplorer')));
-  } else if (restart === 'logoff') toast('info', t('Oturumu kapatıp açtığınızda geçerli olur', 'Takes effect after you sign out and back in'));
+// An Explorer restart is not asked for after every switch: the changes pile up and one banner offers a single restart.
+// Kept outside the component so it survives leaving and coming back to the page.
+let explorerPending = false;
+const pendingListeners = new Set();
+function setExplorerPending(v) { explorerPending = v; pendingListeners.forEach((fn) => fn(v)); }
+function useExplorerPending() {
+  const [v, setV] = useState(explorerPending);
+  useEffect(() => { pendingListeners.add(setV); return () => pendingListeners.delete(setV); }, []);
+  return v;
+}
+
+export function ExplorerRestartBanner() {
+  const pending = useExplorerPending();
+  if (!pending) return null;
+  const restart = () => act(() => call('tweaks.restartExplorer'), t('Gezgin yeniden başlatıldı', 'Explorer restarted')).then((r) => r && setExplorerPending(false));
+  return html`<${Banner} tone="info" icon="refresh" action=${html`<div class="row gap-s">
+      <${Btn} size="sm" kind="ghost" onClick=${() => setExplorerPending(false)}>${t('Kapat', 'Dismiss')}<//>
+      <${Btn} size="sm" kind="primary" onClick=${restart}>${t('Gezgin\'i yeniden başlat', 'Restart Explorer')}<//></div>`}>
+    ${t('Bazı değişiklikler Gezgin yeniden başlayınca görünecek. Ayarları bitirince bir kez yeniden başlatın (görev çubuğu bir an kaybolur, açık klasör pencereleri kapanır). Bilgisayarı yeniden başlatmak da yeterli.',
+      'Some changes show after Explorer restarts. Restart it once when you are done (the taskbar disappears for a moment and open folder windows close). Restarting the PC works too.')}<//>`;
+}
+
+// Tweaks that need administrator rights, switched while OptiCore is not elevated. Instead of relaunching right away, they are
+// queued (the switch stays where the user put it), and applied in one go after one "restart as administrator".
+// localStorage lives in the WebView2 data folder that the elevated instance shares, so the queue survives the relaunch.
+const PENDING_KEY = 'opticore.pendingAdminTweaks';
+const readPending = () => { try { return JSON.parse(localStorage.getItem(PENDING_KEY) || '{}') || {}; } catch { return {}; } };
+let pendingAdmin = readPending();
+const adminListeners = new Set();
+function setPendingAdmin(next) {
+  pendingAdmin = next;
+  if (Object.keys(next).length) localStorage.setItem(PENDING_KEY, JSON.stringify(next)); else localStorage.removeItem(PENDING_KEY);
+  adminListeners.forEach((fn) => fn(next));
+}
+function usePendingAdmin() {
+  const [v, setV] = useState(pendingAdmin);
+  useEffect(() => { adminListeners.add(setV); return () => adminListeners.delete(setV); }, []);
+  return v;
+}
+
+/** Called once at startup when OptiCore runs as administrator: applies what was queued before the relaunch. */
+export async function applyPendingAdminTweaks() {
+  const queued = readPending();
+  const ids = Object.keys(queued);
+  if (!ids.length) return;
+  setPendingAdmin({});
+  let applied = 0, restart = 'none';
+  const rank = { reboot: 3, logoff: 2, explorer: 1 };
+  for (const on of [true, false]) {
+    const group = ids.filter((id) => queued[id] === on);
+    if (!group.length) continue;
+    const r = await act(() => call('tweaks.apply', { ids: group, on }));
+    if (r && !r.simulated) { applied += r.applied || 0; if ((rank[r.restart] || 0) > (rank[restart] || 0)) restart = r.restart; }
+  }
+  if (applied) { toast('good', t(`Bekleyen ${ids.length} ayar yönetici olarak uygulandı`, `${ids.length} waiting tweaks were applied as administrator`)); restartNotice(restart); }
+}
+
+function AdminPendingBanner() {
+  const pending = usePendingAdmin();
+  const n = Object.keys(pending).length;
+  if (!n) return null;
+  return html`<${Banner} tone="warn" icon="shield" action=${html`<div class="row gap-s">
+      <${Btn} size="sm" kind="ghost" onClick=${() => setPendingAdmin({})}>${t('Vazgeç', 'Discard')}<//>
+      <${Btn} size="sm" kind="primary" onClick=${() => call('shell.relaunchElevated').catch((e) => toast('bad', e.message))}>${t('Yönetici olarak yeniden başlat ve uygula', 'Restart as administrator and apply')}<//></div>`}>
+    ${t(`${n} ayar yönetici yetkisi bekliyor. İstediğiniz kadar ayarı seçin; bitince bir kez yeniden başlatın, hepsi birlikte uygulanır.`,
+      `${n} tweaks are waiting for administrator rights. Pick as many as you like; restart once when you are done and they are applied together.`)}<//>`;
+}
+
+export function restartNotice(restart) {
+  if (restart === 'explorer') setExplorerPending(true);
+  else if (restart === 'logoff') toast('info', t('Oturumu kapatıp açtığınızda geçerli olur', 'Takes effect after you sign out and back in'));
   else if (restart === 'reboot') toast('info', t('Bilgisayar yeniden başlatıldığında geçerli olur', 'Takes effect after the PC restarts'));
 }
 
 function TweakRow({ tw, onToggle, highlight, drifted }) {
   const [open, setOpen] = useState(highlight);
+  const pendingAll = usePendingAdmin();
+  const pending = tw.id in pendingAll ? pendingAll[tw.id] : null;
   const ev = EVIDENCE[tw.evidence], risk = RISK[tw.risk];
   return html`<div id=${'tw-' + tw.id} style=${highlight ? { background: 'var(--accent-soft)' } : null}>
     <div class="item click" onClick=${() => setOpen(!open)}>
@@ -43,6 +108,7 @@ function TweakRow({ tw, onToggle, highlight, drifted }) {
           ${tw.admin && html`<${AdminChip} />`}
           ${tw.restart !== 'none' && html`<${Chip} icon="refresh">${t(...RESTART[tw.restart])}<//>`}
           ${drifted && html`<${Chip} tone="warn" icon="undo">${t('Geri alınmış', 'Was reset')}<//>`}
+          ${pending !== null && html`<${Chip} tone="warn" icon="shield">${t('Yönetici yetkisi bekliyor', 'Waiting for admin rights')}<//>`}
           ${tw.effective === false && html`<${Chip} tone="warn" icon="alert" title=${t('Bu ilke yalnızca ' + EDITION[tw.edition][0] + ' sürümlerinde uygulanır; Windows sürümünüz onu yok sayar.', 'This policy is only applied on ' + EDITION[tw.edition][1] + ' editions; your Windows edition ignores it.')}>${t('Sürümünüzde etkisiz', 'No effect on your edition')}<//>`}
           ${tw.effective !== false && tw.edition !== 'all' && html`<${Chip} title=${t('Yalnızca ' + EDITION[tw.edition][0] + ' sürümlerinde uygulanır.', 'Only applied on ' + EDITION[tw.edition][1] + ' editions.')}>${t(...EDITION[tw.edition])}<//>`}
         </div>
@@ -51,7 +117,7 @@ function TweakRow({ tw, onToggle, highlight, drifted }) {
         ${tw.warning && html`<div class="small" style=${{ marginTop: '3px' }}><span class="warn b">${t('Dikkat', 'Warning')}:</span> <span class="muted">${tw.warning}</span></div>`}
         ${tw.runtimeWarning && html`<div class="small warn" style=${{ marginTop: '3px' }}>${tw.runtimeWarning}</div>`}
       </div>
-      <${Switch} on=${tw.state === 'on'} mixed=${tw.state === 'mixed'} onChange=${(on) => onToggle(tw, tw.state === 'mixed' ? true : on)}
+      <${Switch} on=${pending !== null ? pending : tw.state === 'on'} mixed=${pending === null && tw.state === 'mixed'} onChange=${(on) => onToggle(tw, tw.state === 'mixed' ? true : on)}
         title=${tw.state === 'mixed' ? t('Kısmen uygulanmış: tıklayınca tamamlanır', 'Partly applied: click to complete') : ''} />
     </div>
     ${open && html`<div style=${{ padding: '0 16px 14px', borderBottom: '1px solid var(--line)' }}>
@@ -108,7 +174,17 @@ export default function Tweaks({ sub }) {
     }
     return toggleNow(tw, on);
   };
-  const toggleNow = (tw, on) => act(() => call('tweaks.apply', { ids: [tw.id], on }), (r) => {
+  const toggleNow = (tw, on) => {
+    // Not elevated in the desktop app: queue it instead of relaunching right away (see AdminPendingBanner).
+    if (tw.admin && info && !info.elevated && info.host === 'desktop' && !info.dryRun) {
+      const next = { ...pendingAdmin };
+      if (on === (tw.state === 'on')) delete next[tw.id]; else next[tw.id] = on;
+      setPendingAdmin(next);
+      return Promise.resolve();
+    }
+    return applyNow(tw, on);
+  };
+  const applyNow = (tw, on) => act(() => call('tweaks.apply', { ids: [tw.id], on }), (r) => {
     if (r.simulated) return t('Simülasyon: değişiklik uygulanmadı', 'Simulation: nothing was changed');
     return on ? t('Ayar uygulandı', 'Tweak applied') : t('Windows varsayılanı geri yüklendi', 'Windows default restored');
   }).then((r) => { if (r) { data.reload(); if (!r.simulated && r.applied > 0) restartNotice(r.restart); } });
@@ -136,6 +212,8 @@ export default function Tweaks({ sub }) {
     actions=${html`<${Btn} icon="history" kind="ghost" onClick=${() => go('backup')}>${t('Geri Alma Merkezi', 'Undo Center')}<//>`}>
     <div class="col" style=${{ gap: '14px' }}>
       <${SimulationNote} />
+      <${AdminPendingBanner} />
+      <${ExplorerRestartBanner} />
       ${drift.length > 0 && html`<${Banner} tone="warn" icon="undo" action=${html`<${Btn} size="sm" kind="primary" onClick=${() => act(() => call('tweaks.apply', { ids: drift, on: true }), t('Ayarlar yeniden uygulandı', 'Tweaks re-applied')).then((r) => r && data.reload())}>${t('Yeniden uygula', 'Re-apply')}<//>`}>
         ${t(`Uyguladığınız ${drift.length} ayar geri alınmış (genellikle bir Windows güncellemesi yapar).`, `${drift.length} of the tweaks you applied were reset (usually by a Windows update).`)}<//>`}
       ${cat !== 'power' && html`<${DebloatSection} onChanged=${() => data.reload()} />`}
