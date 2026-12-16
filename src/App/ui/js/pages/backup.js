@@ -6,7 +6,7 @@ export const SOURCES = {
   tweaks: ['Windows Ayarları', 'Windows Tweaks', 'sliders'], startup: ['Başlangıç', 'Startup', 'power'], cleanup: ['Temizlik', 'Cleanup', 'sparkles'],
   processes: ['İşlemler', 'Processes', 'activity'], privacy: ['Gizlilik', 'Privacy', 'eyeOff'], backup: ['Yedekleme', 'Backup', 'history'],
   gaming: ['Oyun', 'Gaming', 'gamepad'], network: ['Ağ', 'Network', 'wifi'], apps: ['Uygulamalar', 'Apps', 'package'], automation: ['Otomatik bakım', 'Automation', 'repeat'],
-  tools: ['Araçlar', 'Tools', 'wrench'], overclock: ['Hız Aşırtma', 'Overclocking', 'rocket'], drivers: ['Sürücüler', 'Drivers', 'plug'],
+  tools: ['Araçlar', 'Tools', 'wrench'], debloat: ['Debloat', 'Debloat', 'sparkles'], overclock: ['Hız Aşırtma', 'Overclocking', 'rocket'], drivers: ['Sürücüler', 'Drivers', 'plug'],
 };
 const STATUS = {
   intact: ['Hâlâ geçerli', 'Still in effect', 'good'], restored: ['Eski değerine dönmüş', 'Back at the old value', 'warn'], changed: ['Başka bir şey değiştirmiş', 'Changed by something else', 'warn'],
@@ -22,6 +22,8 @@ function describe(e) {
     case 'reg.key': return t('anahtar silindi', 'key deleted');
     case 'service.start': return `${b.mode ?? '?'}  →  ${a.mode}`;
     case 'task.enabled': return `${b.enabled === '1' ? t('etkin', 'enabled') : t('devre dışı', 'disabled')}  →  ${a.enabled === '1' ? t('etkin', 'enabled') : t('devre dışı', 'disabled')}`;
+    case 'env.machine': return `${b.exists === '1' ? b.value : t('(yok)', '(absent)')}  →  ${a.exists === '1' ? a.value : t('(yok)', '(absent)')}`;
+    case 'task.absent': return t('görev bu Windows sürümünde yok: atlandı', 'task not present on this Windows build: skipped');
     case 'power.scheme': return `${b.guid ?? '?'}  →  ${a.guid}`;
     case 'command': return `${a.file ? a.file.split('\\').pop() : ''} ${a.args ?? ''}`;
     case 'files.deleted': case 'files.recycled': return a.bytes ? bytes(+a.bytes) + (a.files ? ` · ${num(+a.files)} ${t('dosya', 'files')}` : '') : '';

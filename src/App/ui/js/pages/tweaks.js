@@ -1,12 +1,15 @@
 // Windows Tweaks: every setting states its evidence, risk, trade-off and the exact change it makes.
 import { html, useState, useEffect, useMemo, useRpc, call, act, t, cx, num, matches, confirmDialog, toast, go, app, useStore } from '../lib/core.js';
 import { Page, Card, Tabs, Btn, Chip, Search, Switch, Icon, Empty, Loading, Banner, Async, SimulationNote, AdminChip, openUrl } from '../lib/ui.js';
+import DebloatSection from './debloat.js';
 
 const CATEGORIES = [
   ['privacy', 'Gizlilik', 'Privacy', 'eyeOff'], ['telemetry', 'Telemetri', 'Telemetry', 'activity'], ['performance', 'Performans', 'Performance', 'bolt'],
   ['visual', 'Görünüm', 'Visuals', 'sun'], ['gaming', 'Oyun', 'Gaming', 'gamepad'], ['explorer', 'Gezgin ve görev çubuğu', 'Explorer and taskbar', 'folder'],
-  ['updates', 'Güncellemeler', 'Updates', 'refresh'],
+  ['updates', 'Güncellemeler', 'Updates', 'refresh'], ['ai', 'Yapay zekâ ve Copilot', 'AI and Copilot', 'sparkles'], ['edge', 'Microsoft Edge', 'Microsoft Edge', 'globe'],
+  ['start', 'Başlat menüsü', 'Start menu', 'windows'], ['thirdparty', 'Üçüncü taraf telemetri', 'Third-party telemetry', 'puzzle'], ['onedrive', 'OneDrive', 'OneDrive', 'upload'],
 ];
+const EDITION = { pro: ['Pro ve üstü', 'Pro and above'], enterprise: ['Enterprise/Education', 'Enterprise/Education'] };
 const EVIDENCE = {
   proven: ['Kanıtlı', 'Proven', 'good', 'Yaptığını söylediği şeyi yapar; etkisi doğrudan görülür ya da ölçülür.', 'Does what it says; the effect is directly visible or measurable.'],
   situational: ['Duruma bağlı', 'Situational', 'info', 'Yalnızca belirli donanım ya da kullanım biçimlerinde fayda sağlar.', 'Helps only on certain hardware or usage patterns.'],
@@ -40,9 +43,13 @@ function TweakRow({ tw, onToggle, highlight, drifted }) {
           ${tw.admin && html`<${AdminChip} />`}
           ${tw.restart !== 'none' && html`<${Chip} icon="refresh">${t(...RESTART[tw.restart])}<//>`}
           ${drifted && html`<${Chip} tone="warn" icon="undo">${t('Geri alınmış', 'Was reset')}<//>`}
+          ${tw.effective === false && html`<${Chip} tone="warn" icon="alert" title=${t('Bu ilke yalnızca ' + EDITION[tw.edition][0] + ' sürümlerinde uygulanır; Windows sürümünüz onu yok sayar.', 'This policy is only applied on ' + EDITION[tw.edition][1] + ' editions; your Windows edition ignores it.')}>${t('Sürümünüzde etkisiz', 'No effect on your edition')}<//>`}
+          ${tw.effective !== false && tw.edition !== 'all' && html`<${Chip} title=${t('Yalnızca ' + EDITION[tw.edition][0] + ' sürümlerinde uygulanır.', 'Only applied on ' + EDITION[tw.edition][1] + ' editions.')}>${t(...EDITION[tw.edition])}<//>`}
         </div>
         <div class="s">${tw.description}</div>
         ${tw.tradeoff && html`<div class="small" style=${{ marginTop: '3px' }}><span class="warn b">${t('Karşılığında', 'Trade-off')}:</span> <span class="muted">${tw.tradeoff}</span></div>`}
+        ${tw.warning && html`<div class="small" style=${{ marginTop: '3px' }}><span class="warn b">${t('Dikkat', 'Warning')}:</span> <span class="muted">${tw.warning}</span></div>`}
+        ${tw.runtimeWarning && html`<div class="small warn" style=${{ marginTop: '3px' }}>${tw.runtimeWarning}</div>`}
       </div>
       <${Switch} on=${tw.state === 'on'} mixed=${tw.state === 'mixed'} onChange=${(on) => onToggle(tw, tw.state === 'mixed' ? true : on)}
         title=${tw.state === 'mixed' ? t('Kısmen uygulanmış: tıklayınca tamamlanır', 'Partly applied: click to complete') : ''} />
@@ -50,6 +57,7 @@ function TweakRow({ tw, onToggle, highlight, drifted }) {
     ${open && html`<div style=${{ padding: '0 16px 14px', borderBottom: '1px solid var(--line)' }}>
       <div class="tiny dim" style=${{ marginBottom: '4px' }}>${t('Tam olarak ne değişir?', 'What exactly changes?')}</div>
       <div class="code">${tw.changes.join('\n')}</div>
+      ${tw.tasksMissing && tw.tasksMissing.length > 0 && html`<div class="tiny dim mt-s">${t('Bu Windows sürümünde bulunmayan görevler atlanır: ', 'Tasks this Windows build does not have are skipped: ')}${tw.tasksMissing.length}</div>`}
       <div class="tiny dim mt-s">${t('Kapatırsanız Windows varsayılanı geri yüklenir. Önceki değerin birebir aynısına dönmek için Geri Alma Merkezi\'ni kullanın.', 'Turning it off restores the Windows default. To return to the exact previous value, use the Undo Center.')}</div>
     </div>`}
   </div>`;
@@ -93,7 +101,14 @@ export default function Tweaks({ sub }) {
     if (focus && data.data) setTimeout(() => { const el = document.getElementById('tw-' + focus); if (el) el.scrollIntoView({ block: 'center' }); }, 60);
   }, [focus, !!data.data]);
 
-  const toggle = (tw, on) => act(() => call('tweaks.apply', { ids: [tw.id], on }), (r) => {
+  const toggle = async (tw, on) => {
+    if (on && (tw.warning || tw.runtimeWarning)) {
+      const ok = await confirmDialog({ title: tw.title, body: [tw.warning, tw.runtimeWarning].filter(Boolean).join('\n\n'), confirm: t('Yine de uygula', 'Apply anyway'), danger: tw.risk === 'advanced' });
+      if (!ok) return;
+    }
+    return toggleNow(tw, on);
+  };
+  const toggleNow = (tw, on) => act(() => call('tweaks.apply', { ids: [tw.id], on }), (r) => {
     if (r.simulated) return t('Simülasyon: değişiklik uygulanmadı', 'Simulation: nothing was changed');
     return on ? t('Ayar uygulandı', 'Tweak applied') : t('Windows varsayılanı geri yüklendi', 'Windows default restored');
   }).then((r) => { if (r) { data.reload(); if (!r.simulated && r.applied > 0) restartNotice(r.restart); } });
@@ -123,6 +138,7 @@ export default function Tweaks({ sub }) {
       <${SimulationNote} />
       ${drift.length > 0 && html`<${Banner} tone="warn" icon="undo" action=${html`<${Btn} size="sm" kind="primary" onClick=${() => act(() => call('tweaks.apply', { ids: drift, on: true }), t('Ayarlar yeniden uygulandı', 'Tweaks re-applied')).then((r) => r && data.reload())}>${t('Yeniden uygula', 'Re-apply')}<//>`}>
         ${t(`Uyguladığınız ${drift.length} ayar geri alınmış (genellikle bir Windows güncellemesi yapar).`, `${drift.length} of the tweaks you applied were reset (usually by a Windows update).`)}<//>`}
+      ${cat !== 'power' && html`<${DebloatSection} onChanged=${() => data.reload()} />`}
       ${data.data && cat !== 'power' && html`<div class="grid c4">
         ${data.data.presets.map((p) => {
           const left = items.filter((x) => x.presets.includes(p.id) && x.state !== 'on').length;

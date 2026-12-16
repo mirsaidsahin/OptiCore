@@ -28,6 +28,10 @@ public static class JournalTrust
         "reg.value" => !IsUserHive(e.After.GetValueOrDefault("path") ?? PathPart(e.Target)),
         "reg.key" or "startup.uwp" => !IsUserHive(e.Target),
         "file.move" => !(UnderProfile(e.Before.GetValueOrDefault("from")) && UnderProfile(e.After.GetValueOrDefault("to"))),
+        // Machine environment variables live in HKLM and every program started later inherits them: never user-level.
+        "env.machine" => true,
+        // OneDrive (re)installation and the new-user profile template are machine-wide as well.
+        "onedrive.uninstall" or "onedrive.newusers" => true,
         _ => true, // service.start, task.enabled, power.scheme, power.value, dns.servers, command and anything unknown
     };
 

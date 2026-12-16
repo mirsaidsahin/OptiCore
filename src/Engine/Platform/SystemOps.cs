@@ -112,10 +112,88 @@ public static class TaskSched
         try { return (bool)Find(taskPath).Enabled; } catch { return null; }
     }
 
+    /// <summary>Full paths of the tasks directly inside a folder whose name starts with <paramref name="prefix"/> (empty when the folder does not exist).</summary>
+    public static string[] Names(string folder, string prefix)
+    {
+        try
+        {
+            dynamic f = Connect().GetFolder(folder);
+            var list = new List<string>();
+            foreach (dynamic task in f.GetTasks(1))
+            {
+                string name = task.Name;
+                if (name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) list.Add(folder.TrimEnd('\\') + "\\" + name);
+            }
+            return [.. list];
+        }
+        catch { return []; }
+    }
+
     public static void SetEnabled(string taskPath, bool enabled)
     {
         try { Find(taskPath).Enabled = enabled; }
         catch (COMException e) when ((uint)e.HResult == 0x80070005) { throw new UnauthorizedAccessException("Task Scheduler", e); }
+    }
+}
+
+/// <summary>
+/// Machine-wide environment variables (HKLM\...\Session Manager\Environment). Tests replace <see cref="Backend"/> with an
+/// in-memory store so nothing real is touched.
+/// </summary>
+public static class MachineEnv
+{
+    public interface IBackend
+    {
+        string? Get(string name);
+        /// <summary>Sets the variable, or removes it when <paramref name="value"/> is null.</summary>
+        void Set(string name, string? value);
+    }
+
+    private sealed class SystemBackend : IBackend
+    {
+        public string? Get(string name) => Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.Machine);
+        // Writes the registry value and broadcasts WM_SETTINGCHANGE so newly started programs see it.
+        public void Set(string name, string? value) => Environment.SetEnvironmentVariable(name, value, EnvironmentVariableTarget.Machine);
+    }
+
+    public static IBackend Backend { get; set; } = new SystemBackend();
+
+    public static string? Get(string name) => Backend.Get(name);
+    public static void Set(string name, string? value)
+    {
+        if (name.Length == 0 || name.Any(ch => !(char.IsLetterOrDigit(ch) || ch == '_'))) throw new ArgumentException("Invalid environment variable name");
+        Backend.Set(name, value);
+    }
+}
+
+/// <summary>
+/// Edits the profile template new user accounts are created from (C:\Users\Default\NTUSER.DAT) by loading it
+/// under a temporary key. Needs administrator rights.
+/// </summary>
+public static class DefaultUserHive
+{
+    public const string Mount = @"HKU\OptiCore_DefaultUser";
+
+    public static string HivePath => Path.Combine(Paths.SystemDrive, "Users", "Default", "NTUSER.DAT");
+
+    public static bool Exists => File.Exists(HivePath);
+
+    /// <summary>Loads the hive, runs <paramref name="edit"/> and always unloads it again.</summary>
+    public static void Edit(Action edit)
+    {
+        var load = Proc.Run(Proc.Sys("reg.exe"), $"load HKU\\OptiCore_DefaultUser \"{HivePath}\"");
+        if (!load.Ok) throw load.ExitCode == 1 && load.Text.Contains("denied", StringComparison.OrdinalIgnoreCase) ? new UnauthorizedAccessException(load.Text) : new InvalidOperationException("reg load: " + load.Text);
+        try { edit(); }
+        finally
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            for (int i = 0; i < 5; i++)
+            {
+                if (Proc.Run(Proc.Sys("reg.exe"), "unload HKU\\OptiCore_DefaultUser").Ok) break;
+                Thread.Sleep(300);
+            }
+        }
     }
 }
 
@@ -137,12 +215,42 @@ public static class RegState
         return state;
     }
 
+    /// <summary>
+    /// After an undo removes a policy value, deletes the policy keys left empty (e.g. ...\Policies\Microsoft\Edge), walking up
+    /// but never past the "Policies" key itself. Only keys below a Policies segment are touched: an empty policy key has no
+    /// effect, while empty keys elsewhere (CLSID overrides and the like) can mean something.
+    /// </summary>
+    internal static void PruneEmptyPolicyKeys(string path, RegistryView view)
+    {
+        const string marker = @"\Policies\";
+        int at = path.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+        if (at < 0) return;
+        int floor = at + marker.Length - 1; // length of "...\Policies"
+        string current = path.TrimEnd('\\');
+        try
+        {
+            while (current.Length > floor)
+            {
+                using (var key = Reg.Open(current, false, view))
+                    if (key is not null && (key.ValueCount > 0 || key.SubKeyCount > 0)) return;
+                int cut = current.LastIndexOf('\\');
+                if (cut <= floor - 1) return;
+                string parent = current[..cut];
+                using (var parentKey = Reg.Open(parent, true, view))
+                    parentKey?.DeleteSubKey(current[(cut + 1)..], throwOnMissingSubKey: false);
+                current = parent;
+            }
+        }
+        catch (Exception e) when (e is UnauthorizedAccessException or System.Security.SecurityException or IOException or InvalidOperationException) { /* leaving an empty key is harmless */ }
+    }
+
     public static void Write(string path, string name, Dictionary<string, string?> state, RegistryView view)
     {
         if (state.GetValueOrDefault("exists") != "1")
         {
-            using var existing = Reg.Open(path, true, view);
-            existing?.DeleteValue(name, throwOnMissingValue: false);
+            using (var existing = Reg.Open(path, true, view))
+                existing?.DeleteValue(name, throwOnMissingValue: false);
+            PruneEmptyPolicyKeys(path, view);
             return;
         }
         var kind = Enum.Parse<RegistryValueKind>(state["kind"] ?? "String");

@@ -84,6 +84,8 @@ public sealed class ChangeJournal
         _undo["service.start"] = e => ServiceOps.SetStartMode(e.Target, e.Before["mode"]!);
         _undo["task.enabled"] = e => TaskSched.SetEnabled(e.Target, e.Before["enabled"] == "1");
         _undo["power.scheme"] = e => { if (!PowerPlans.SetActive(Guid.Parse(e.Before["guid"]!))) throw new InvalidOperationException("Could not restore the power plan"); };
+        // Machine-wide environment variable: Before.exists/value hold what to put back (variable removed when it did not exist).
+        _undo["env.machine"] = e => MachineEnv.Set(e.Target, e.Before.GetValueOrDefault("exists") == "1" ? e.Before.GetValueOrDefault("value") ?? "" : null);
         _undo["command"] = e =>
         {
             var r = Proc.Run(e.Before["file"]!, e.Before["args"] ?? "", 120000);
@@ -264,9 +266,21 @@ public sealed class ChangeScope : IDisposable
             reversible: ServiceOps.StartMode(name) is "auto" or "delayed-auto" or "demand" or "disabled",
             () => ServiceOps.SetStartMode(name, startMode));
 
+    /// <summary>Sets a machine-wide environment variable (null removes it). Reversible: the previous value is recorded.</summary>
+    public ChangeEntry EnvVar(string name, string? value)
+    {
+        string? was = MachineEnv.Get(name);
+        return Add("env.machine", name,
+            new() { ["exists"] = was is null ? "0" : "1", ["value"] = was },
+            new() { ["exists"] = value is null ? "0" : "1", ["value"] = value },
+            reversible: true, () => MachineEnv.Set(name, value));
+    }
+
     public ChangeEntry Task(string taskPath, bool enabled)
     {
         bool? was = TaskSched.GetEnabled(taskPath);
+        // A task this Windows build does not have is not an error: say so in the record and move on.
+        if (was is null) return Note("task.absent", taskPath, new() { ["wanted"] = enabled ? "enabled" : "disabled" }, applied: false);
         return Add("task.enabled", taskPath,
             new() { ["enabled"] = was == true ? "1" : "0" }, new() { ["enabled"] = enabled ? "1" : "0" },
             reversible: was is not null, () => TaskSched.SetEnabled(taskPath, enabled));

@@ -28,6 +28,10 @@ public sealed class InstalledApp
     public bool Bloat { get; set; }
     public LText? BloatReason { get; set; }
     public bool Removable { get; set; } = true;
+    /// <summary>Store bloat only: the lowest debloat level (1-3) that removes it, "xbox" for apps needing an explicit opt-in, and a caution to show.</summary>
+    public int? BloatLevel { get; set; }
+    public string? BloatGroup { get; set; }
+    public LText? BloatWarning { get; set; }
     public DateTime? LastUsed { get; set; }
     public string? PackageFullName { get; set; }
 
@@ -47,28 +51,54 @@ public sealed class AppsService
     private long _cacheAt;
     private readonly Dictionary<string, (string Name, string? Publisher, string? Location, DateTime At)> _removed = [];
 
-    // Preinstalled consumer apps that most people never open. Matched against Store package names.
-    private static readonly (string Pattern, LText Why)[] StoreBloat =
+    /// <summary>
+    /// A preinstalled or promoted Store app. Level says which debloat level offers it (1 Recommended, 2 Strong, 3 Full);
+    /// Group "xbox" apps additionally need the user's explicit opt-in because Game Pass depends on them.
+    /// </summary>
+    public sealed record BloatApp(string Pattern, LText Why, int Level, string Group = "", LText? Warning = null);
+
+    private static readonly LText Promo = Loc.T("Önceden yüklü uygulama", "Preinstalled app");
+    private static readonly LText XboxWarn = Loc.T("Game Pass ve Xbox oyunları bu uygulamaya ihtiyaç duyabilir; oyun hizmetleri kullanıyorsanız kaldırmayın.", "Game Pass and Xbox games may need this app; do not remove it if you use those services.");
+
+    // Preinstalled consumer apps that most people never open, matched against Store package names (prefix match).
+    // Level 1 = third-party promotions, 2 = Microsoft promotions and rarely used extras, 3 = optional apps some people use.
+    public static readonly BloatApp[] StoreBloat =
     [
-        ("Clipchamp.Clipchamp", Loc.T("Önceden yüklü video düzenleyici", "Preinstalled video editor")),
-        ("Microsoft.BingNews", Loc.T("Haber uygulaması", "News app")), ("Microsoft.BingWeather", Loc.T("Hava durumu uygulaması", "Weather app")),
-        ("Microsoft.BingSearch", Loc.T("Bing arama uygulaması", "Bing search app")), ("Microsoft.GetHelp", Loc.T("Yardım Al uygulaması", "Get Help app")),
-        ("Microsoft.Getstarted", Loc.T("İpuçları uygulaması", "Tips app")), ("Microsoft.MicrosoftSolitaireCollection", Loc.T("Reklam içeren oyun", "Game with ads")),
-        ("Microsoft.MicrosoftOfficeHub", Loc.T("Office tanıtım uygulaması", "Office promotion app")), ("Microsoft.People", Loc.T("Kişiler uygulaması", "People app")),
-        ("Microsoft.PowerAutomateDesktop", Loc.T("Otomasyon aracı (çoğu kişi kullanmaz)", "Automation tool (rarely used)")), ("Microsoft.Todos", Loc.T("Yapılacaklar uygulaması", "To Do app")),
-        ("Microsoft.WindowsFeedbackHub", Loc.T("Geri bildirim uygulaması", "Feedback app")), ("Microsoft.WindowsMaps", Loc.T("Haritalar", "Maps")),
-        ("Microsoft.ZuneMusic", Loc.T("Medya Oynatıcı (eski Groove)", "Media Player (old Groove)")), ("Microsoft.YourPhone", Loc.T("Telefon Bağlantısı", "Phone Link")),
-        ("Microsoft.MicrosoftStickyNotes", Loc.T("Yapışkan Notlar", "Sticky Notes")), ("MicrosoftCorporationII.QuickAssist", Loc.T("Uzaktan Yardım", "Quick Assist")),
-        ("Microsoft.Windows.DevHome", Loc.T("Geliştirici panosu", "Developer dashboard")), ("MicrosoftTeams", Loc.T("Kişisel Teams", "Teams (personal)")),
-        ("Microsoft.OutlookForWindows", Loc.T("Yeni Outlook", "New Outlook")), ("Microsoft.549981C3F5F10", "Cortana"),
-        ("SpotifyAB.SpotifyMusic", Loc.T("Önceden yüklü Spotify", "Preinstalled Spotify")), ("Disney.", Loc.T("Önceden yüklü uygulama", "Preinstalled app")),
-        ("king.com.", Loc.T("Önceden yüklü oyun", "Preinstalled game")), ("Facebook.", Loc.T("Önceden yüklü uygulama", "Preinstalled app")),
-        ("AmazonVideo.", Loc.T("Önceden yüklü uygulama", "Preinstalled app")), ("BytedancePte.", Loc.T("Önceden yüklü uygulama", "Preinstalled app")),
-        ("5A894077.McAfeeSecurity", Loc.T("Deneme sürümü güvenlik yazılımı", "Trial security software")),
+        // ---- level 1: third-party promotions and trials
+        new("SpotifyAB.SpotifyMusic", Loc.T("Önceden yüklü Spotify", "Preinstalled Spotify"), 1), new("Disney.", Promo, 1),
+        new("king.com.", Loc.T("Önceden yüklü oyun", "Preinstalled game"), 1), new("Facebook.", Promo, 1),
+        new("AmazonVideo.", Promo, 1), new("BytedancePte.", Loc.T("Önceden yüklü TikTok", "Preinstalled TikTok"), 1),
+        new("5A894077.McAfeeSecurity", Loc.T("Deneme sürümü güvenlik yazılımı", "Trial security software"), 1),
+        // ---- level 2: Microsoft promotions, legacy and rarely used apps
+        new("Clipchamp.Clipchamp", Loc.T("Önceden yüklü video düzenleyici", "Preinstalled video editor"), 2),
+        new("Microsoft.BingNews", Loc.T("Haber uygulaması", "News app"), 2), new("Microsoft.BingSearch", Loc.T("Bing arama uygulaması", "Bing search app"), 2),
+        new("Microsoft.BingFinance", Loc.T("Bing Finans", "Bing Finance"), 2), new("Microsoft.BingSports", Loc.T("Bing Spor", "Bing Sports"), 2),
+        new("Microsoft.Getstarted", Loc.T("İpuçları uygulaması", "Tips app"), 2), new("Microsoft.MicrosoftSolitaireCollection", Loc.T("Reklam içeren oyun", "Game with ads"), 2),
+        new("Microsoft.MicrosoftOfficeHub", Loc.T("Office tanıtım uygulaması", "Office promotion app"), 2),
+        new("Microsoft.Windows.DevHome", Loc.T("Geliştirici panosu", "Developer dashboard"), 2), new("MicrosoftTeams", Loc.T("Kişisel Teams", "Teams (personal)"), 2),
+        new("Microsoft.Copilot", Loc.T("Copilot uygulaması", "Copilot app"), 2), new("Microsoft.549981C3F5F10", "Cortana", 2),
+        new("7EE7776C.LinkedInforWindows", Loc.T("LinkedIn uygulaması", "LinkedIn app"), 2),
+        new("Microsoft.MixedReality.Portal", Loc.T("Karma Gerçeklik Portalı (çoğu bilgisayarda gereksiz)", "Mixed Reality Portal (unneeded on most PCs)"), 2),
+        new("Microsoft.Microsoft3DViewer", Loc.T("3B Görüntüleyici (kullanımdan kaldırıldı)", "3D Viewer (discontinued)"), 2), new("Microsoft.Print3D", Loc.T("Print 3D (kullanımdan kaldırıldı)", "Print 3D (discontinued)"), 2),
+        new("Microsoft.SkypeApp", Loc.T("Skype (kullanımdan kaldırıldı)", "Skype (discontinued)"), 2),
+        // ---- level 3: optional apps; some people do use these
+        new("Microsoft.BingWeather", Loc.T("Hava durumu uygulaması", "Weather app"), 3), new("Microsoft.GetHelp", Loc.T("Yardım Al uygulaması", "Get Help app"), 3),
+        new("Microsoft.People", Loc.T("Kişiler uygulaması", "People app"), 3),
+        new("Microsoft.PowerAutomateDesktop", Loc.T("Otomasyon aracı (çoğu kişi kullanmaz)", "Automation tool (rarely used)"), 3), new("Microsoft.Todos", Loc.T("Yapılacaklar uygulaması", "To Do app"), 3),
+        new("Microsoft.WindowsFeedbackHub", Loc.T("Geri bildirim uygulaması", "Feedback app"), 3), new("Microsoft.WindowsMaps", Loc.T("Haritalar", "Maps"), 3),
+        new("Microsoft.ZuneMusic", Loc.T("Medya Oynatıcı (eski Groove)", "Media Player (old Groove)"), 3, Warning: Loc.T("Başka bir müzik/video oynatıcınız yoksa bu uygulamayı kaldırmayın.", "Keep it unless you have another music/video player.")),
+        new("Microsoft.YourPhone", Loc.T("Telefon Bağlantısı", "Phone Link"), 3), new("Microsoft.MicrosoftStickyNotes", Loc.T("Yapışkan Notlar", "Sticky Notes"), 3),
+        new("MicrosoftCorporationII.QuickAssist", Loc.T("Uzaktan Yardım", "Quick Assist"), 3), new("MicrosoftCorporationII.MicrosoftFamily", Loc.T("Microsoft Aile", "Microsoft Family"), 3),
+        new("Microsoft.OutlookForWindows", Loc.T("Yeni Outlook", "New Outlook"), 3, Warning: Loc.T("Yeni Outlook'u e-postanız için kullanıyorsanız kaldırmayın.", "Keep it if you read your mail in the new Outlook.")),
+        new("Microsoft.WindowsCommunicationsApps", Loc.T("Posta ve Takvim (kullanımdan kaldırıldı)", "Mail and Calendar (discontinued)"), 3),
+        // ---- Xbox: only with an explicit opt-in
+        new("Microsoft.GamingApp", Loc.T("Xbox uygulaması", "Xbox app"), 3, "xbox", XboxWarn), new("Microsoft.XboxApp", Loc.T("Xbox Konsol Arkadaşı", "Xbox Console Companion"), 3, "xbox", XboxWarn),
+        new("Microsoft.XboxGamingOverlay", Loc.T("Xbox Game Bar", "Xbox Game Bar"), 3, "xbox", XboxWarn), new("Microsoft.Xbox.TCUI", Loc.T("Xbox oyun içi arayüz", "Xbox in-game UI"), 3, "xbox", XboxWarn),
+        new("Microsoft.XboxSpeechToTextOverlay", Loc.T("Xbox sesli yazma katmanı", "Xbox speech-to-text overlay"), 3, "xbox", XboxWarn),
     ];
 
-    // Store packages Windows needs: never offered for removal.
-    private static readonly string[] StoreKeep =
+    // Store packages Windows (or the Store itself) needs: never offered for removal, whatever any list says.
+    public static readonly string[] StoreKeep =
     [
         "Microsoft.WindowsStore", "Microsoft.StorePurchaseApp", "Microsoft.DesktopAppInstaller", "Microsoft.Windows.Photos", "Microsoft.WindowsCalculator",
         "Microsoft.WindowsNotepad", "Microsoft.Paint", "Microsoft.ScreenSketch", "Microsoft.WindowsTerminal", "Microsoft.SecHealthUI", "Microsoft.VCLibs",
@@ -76,7 +106,26 @@ public sealed class AppsService
         "Microsoft.WebMediaExtensions", "Microsoft.WebpImageExtension", "Microsoft.RawImageExtension", "Microsoft.AV1VideoExtension", "Microsoft.MPEG2VideoExtension",
         "Microsoft.Services.Store", "Microsoft.WindowsCamera", "Microsoft.ApplicationCompatibilityEnhancements", "MicrosoftWindows.Client", "Microsoft.Winget",
         "Microsoft.XboxIdentityProvider", "Microsoft.XboxGameCallableUI", "Microsoft.GamingServices", "Microsoft.WidgetsPlatformRuntime", "Microsoft.Edge",
+        "Microsoft.MicrosoftEdge", "Microsoft.Windows.ShellExperienceHost", "Microsoft.Windows.StartMenuExperienceHost", "Microsoft.Windows.CloudExperienceHost",
+        "Microsoft.Windows.Search", "Microsoft.Windows.ContentDeliveryManager", "Microsoft.AAD.BrokerPlugin", "Microsoft.AccountsControl", "Microsoft.LockApp",
+        "Microsoft.Win32WebViewHost", "Microsoft.CredDialogHost", "Microsoft.BioEnrollment", "Microsoft.Windows.AssignedAccessLockApp", "Microsoft.Windows.Ai.",
+        "MicrosoftCorporationII.WinAppRuntime", "Microsoft.DirectXRuntime", "Microsoft.WindowsSoundRecorder",
     ];
+
+    /// <summary>True for packages that must never be removed (framework, shell, Store, security and the apps people expect on every PC).</summary>
+    public static bool IsProtectedStorePackage(string packageName) => StoreKeep.Any(k => packageName.StartsWith(k, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>The bloat entry a Store package name belongs to, or null (never for protected packages).</summary>
+    public static BloatApp? ClassifyStore(string packageName) =>
+        IsProtectedStorePackage(packageName) ? null : StoreBloat.FirstOrDefault(b => packageName.StartsWith(b.Pattern, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>The installed Store apps a debloat level removes (Xbox apps only with the explicit opt-in). Pure: protected apps can never be in the result.</summary>
+    public static List<InstalledApp> DebloatTargets(IEnumerable<InstalledApp> apps, int level, bool includeXbox) =>
+        [.. apps.Where(a => a.Kind == "store" && a.Removable && a.Bloat && a.BloatLevel is > 0 && a.BloatLevel <= level && (includeXbox || a.BloatGroup != "xbox")
+            && a.PackageFullName is { Length: > 0 } full && !IsProtectedStorePackage(PackageName(full)))];
+
+    /// <summary>"Microsoft.BingNews_4.55.1_x64__8wekyb3d8bbwe" → "Microsoft.BingNews".</summary>
+    public static string PackageName(string packageFullName) => packageFullName.Split('_')[0];
 
     // Trial and OEM utilities that ship on new PCs. Matched against display names.
     private static readonly (string Pattern, LText Why)[] Win32Bloat =
@@ -167,15 +216,16 @@ public sealed class AppsService
             string name = S("n"), full = S("f"), display = S("d");
             if (display.StartsWith("ms-resource:", StringComparison.OrdinalIgnoreCase)) display = ShellOps.PackageString(full, display) ?? ShellOps.PrettyPackageName(name);
             if (display.Length == 0) display = ShellOps.PrettyPackageName(name);
-            bool keep = StoreKeep.Any(k => name.StartsWith(k, StringComparison.OrdinalIgnoreCase)) || (e.TryGetProperty("nr", out var nr) && nr.ValueKind == System.Text.Json.JsonValueKind.True);
-            var bloat = StoreBloat.FirstOrDefault(b => name.StartsWith(b.Pattern, StringComparison.OrdinalIgnoreCase));
+            bool keep = IsProtectedStorePackage(name) || (e.TryGetProperty("nr", out var nr) && nr.ValueKind == System.Text.Json.JsonValueKind.True);
+            var bloat = keep ? null : ClassifyStore(name);
             string publisher = S("p");
             int cn = publisher.IndexOf("CN=", StringComparison.Ordinal);
             var app = new InstalledApp
             {
                 Id = "s:" + full, Kind = "store", Name = display, Version = S("v"), Location = S("l"), PackageFullName = full,
                 Publisher = cn >= 0 ? publisher[(cn + 3)..].Split(',')[0] : publisher, Removable = !keep,
-                Bloat = !keep && bloat.Pattern is not null, BloatReason = bloat.Pattern is null ? (LText?)null : bloat.Why,
+                Bloat = bloat is not null, BloatReason = bloat?.Why, BloatLevel = bloat?.Level,
+                BloatGroup = bloat is { Group.Length: > 0 } ? bloat.Group : null, BloatWarning = bloat?.Warning,
             };
             try { if (Directory.Exists(app.Location)) app.Installed = Directory.GetCreationTimeUtc(app.Location); } catch { /* no access */ }
             list.Add(app);
@@ -230,7 +280,7 @@ public sealed class AppsService
         return null;
     }
 
-    private object Uninstall(string[] ids, bool silent, JobContext job)
+    private object Uninstall(string[] ids, bool silent, bool forNewUsers, JobContext job)
     {
         var apps = ids.Select(id => List().FirstOrDefault(a => a.Id == id) ?? throw RpcException.NotFound("App not found")).ToList();
         if (apps.Any(a => !a.Removable)) throw RpcException.Denied(Loc.S("Windows'un ihtiyaç duyduğu uygulamalar kaldırılamaz.", "Apps Windows needs cannot be removed."));
@@ -243,13 +293,12 @@ public sealed class AppsService
             job.Report(i / (double)apps.Count, Loc.T("Kaldırılıyor: {0}", "Uninstalling: {0}").F(app.Name));
             string status;
             string? error = null;
-            if (scope.DryRun) status = "simulated";
-            else if (app.Kind == "store")
+            if (app.Kind == "store")
             {
-                var r = Proc.PowerShell($"Remove-AppxPackage -Package '{app.PackageFullName!.Replace("'", "''")}'", 180000);
-                status = r.Ok ? "removed" : "failed";
-                if (!r.Ok) error = r.Text.Split('\n').FirstOrDefault(l => l.Trim().Length > 0)?.Trim();
+                results.Add(RemoveStoreApp(scope, app, forNewUsers));
+                continue;
             }
+            if (scope.DryRun) status = "simulated";
             else
             {
                 string? quiet = silent ? QuietCommand(app) : null;
@@ -276,6 +325,46 @@ public sealed class AppsService
         lock (_gate) _cache = null;
         return new { results, simulated = scope.DryRun };
     }
+
+    private static readonly System.Text.RegularExpressions.Regex SafePackageName = new("^[A-Za-z0-9._-]+$", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>
+    /// Removes one Store app for the current user and, when asked, also from the Windows image so that accounts created later
+    /// do not get it (the equivalent of Remove-AppxProvisionedPackage; needs administrator rights). Recorded in the journal as a
+    /// note: a removed Store app cannot be restored by OptiCore, only reinstalled from the Microsoft Store.
+    /// </summary>
+    internal object RemoveStoreApp(ChangeScope scope, InstalledApp app, bool forNewUsers)
+    {
+        string status, newUsers = "";
+        string? error = null;
+        if (IsProtectedStorePackage(PackageName(app.PackageFullName ?? "")) || !app.Removable)
+            return new { id = app.Id, name = app.Name, status = "failed", error = Loc.S("Windows'un ihtiyaç duyduğu uygulamalar kaldırılamaz.", "Apps Windows needs cannot be removed."), newUsers = "", leftoversAvailable = false };
+        if (scope.DryRun) { status = "simulated"; if (forNewUsers) newUsers = "simulated"; }
+        else
+        {
+            var r = Proc.PowerShell($"Remove-AppxPackage -Package '{app.PackageFullName!.Replace("'", "''")}'", 180000);
+            status = r.Ok ? "removed" : "failed";
+            if (!r.Ok) error = r.Text.Split('\n').FirstOrDefault(l => l.Trim().Length > 0)?.Trim();
+            if (forNewUsers)
+            {
+                string name = PackageName(app.PackageFullName!);
+                if (!Elevation.IsElevated) newUsers = "needs-admin";
+                else if (!SafePackageName.IsMatch(name)) newUsers = "failed";
+                else
+                {
+                    var rp = Proc.PowerShell($"$n='{name}'; $p = @(Get-AppxProvisionedPackage -Online | Where-Object {{ $_.DisplayName -eq $n }}); if ($p.Count -eq 0) {{ 'none' }} else {{ $p | Remove-AppxProvisionedPackage -Online | Out-Null; 'removed' }}", 240000);
+                    newUsers = !rp.Ok ? "failed" : rp.StdOut.Contains("none") ? "not-provisioned" : "removed";
+                    if (!rp.Ok && error is null) error = rp.Text.Split('\n').FirstOrDefault(l => l.Trim().Length > 0)?.Trim();
+                }
+            }
+        }
+        if (status is "removed" or "unknown") lock (_gate) _removed[app.Id] = (app.Name, app.Publisher, app.Location, DateTime.UtcNow);
+        scope.Note("app.uninstall", app.Name, new() { ["version"] = app.Version, ["status"] = status, ["kind"] = app.Kind, ["newUsers"] = newUsers.Length > 0 ? newUsers : null, ["package"] = app.PackageFullName }, applied: status == "removed");
+        return new { id = app.Id, name = app.Name, status, error, newUsers, leftoversAvailable = status == "removed" };
+    }
+
+    /// <summary>Forgets the cached app list (after something outside this service removed apps).</summary>
+    internal void Invalidate() { lock (_gate) _cache = null; }
 
     // ------------------------------------------------------------------ leftovers
     private static string[] Tokens(string? name, string? publisher)
@@ -387,8 +476,10 @@ public sealed class AppsService
         rpc.On("apps.uninstall", c =>
         {
             var ids = c.StrArr("ids");
-            bool silent = c.Bool("silent");
-            return _jobs.Start("apps.uninstall", Loc.T("Uygulama kaldırma", "Uninstalling apps"), job => Uninstall(ids, silent, job));
+            bool silent = c.Bool("silent"), forNewUsers = c.Bool("forNewUsers");
+            // Removing the app from the Windows image touches machine-wide state: ask for elevation before starting, not halfway through.
+            if (forNewUsers && !Elevation.IsElevated && !_journal.DryRun && ids.Any(i => i.StartsWith("s:", StringComparison.Ordinal))) throw RpcException.Elevation();
+            return _jobs.Start("apps.uninstall", Loc.T("Uygulama kaldırma", "Uninstalling apps"), job => Uninstall(ids, silent, forNewUsers, job));
         });
         rpc.On("apps.leftovers", c => FindLeftovers(c.StrOrNull("id"), c.StrOrNull("name"), c.StrOrNull("publisher"), c.StrOrNull("location")));
         rpc.On("apps.removeLeftovers", c => RemoveLeftovers(c.StrArr("folders"), c.StrArr("keys"), c.StrArr("files")));

@@ -1,5 +1,5 @@
 // Uninstaller: Win32 and Store apps, bloat detection, batch and silent removal, leftover sweeping, portable apps.
-import { html, useState, useMemo, useRpc, useJob, call, act, t, num, bytes, date, matches, confirmDialog } from '../lib/core.js';
+import { html, useState, useMemo, useRpc, useJob, call, act, t, num, bytes, date, matches, confirmDialog, go, app, useStore } from '../lib/core.js';
 import { Page, Card, Tabs, Btn, Chip, Search, Check, FileIcon, Empty, Loading, Banner, Async, Stat, JobBar, Table, Modal, Switch, SimulationNote } from '../lib/ui.js';
 
 function Leftovers({ app, onClose }) {
@@ -34,6 +34,8 @@ export default function Apps({ sub }) {
   const [query, setQuery] = useState('');
   const [sel, setSel] = useState(new Set());
   const [silent, setSilent] = useState(true);
+  const [forNewUsers, setForNewUsers] = useState(false);
+  const info = useStore(app, (s) => s.info);
   const [leftovers, setLeftovers] = useState(null);
   const [results, setResults] = useState(null);
   const items = list.data ? list.data.items : [];
@@ -44,14 +46,20 @@ export default function Apps({ sub }) {
 
   const run = async () => {
     const apps = items.filter((a) => sel.has(a.id));
+    const hasStore = apps.some((a) => a.kind === 'store');
+    const newUsers = forNewUsers && hasStore;
+    const warned = apps.filter((a) => a.bloatWarning);
     const ok = await confirmDialog({
       title: t(`${apps.length} uygulama kaldırılsın mı?`, `Uninstall ${apps.length} apps?`),
       body: (silent ? t('Destekleyen uygulamalar sessizce kaldırılır; diğerleri kendi kaldırma sihirbazlarını açar.', 'Apps that support it are removed silently; the others open their own uninstall wizard.')
-        : t('Her uygulamanın kendi kaldırma sihirbazı sırayla açılır.', 'Each app\'s own uninstall wizard opens in turn.')) + '\n\n' + t('Ardından geride kalan dosyaları taramayı önereceğim.', 'Afterwards you can scan for leftovers.'),
+        : t('Her uygulamanın kendi kaldırma sihirbazı sırayla açılır.', 'Each app\'s own uninstall wizard opens in turn.')) + '\n\n' + t('Ardından geride kalan dosyaları taramayı önereceğim.', 'Afterwards you can scan for leftovers.')
+        + (hasStore ? '\n\n' + t('Kaldırılan Mağaza uygulamaları Geri Alma ile geri gelmez; Microsoft Mağazası\'ndan yeniden kurulabilir.', 'Removed Store apps do not come back through Undo; reinstall them from the Microsoft Store.') : '')
+        + (newUsers ? '\n' + t('Uygulamalar sonradan oluşturulacak kullanıcı hesaplarından da kaldırılır.', 'The apps are also removed for user accounts created later.') : '')
+        + (warned.length ? '\n\n' + warned.map((a) => a.name + ': ' + a.bloatWarning).join('\n') : ''),
       details: apps.map((a) => '• ' + a.name).join('\n'), confirm: t('Kaldır', 'Uninstall'), danger: true,
     });
     if (!ok) return;
-    const r = await act(() => uninstall.run('apps.uninstall', { ids: [...sel], silent }));
+    const r = await act(() => uninstall.run('apps.uninstall', { ids: [...sel], silent, forNewUsers: newUsers }));
     if (r) { setResults(r); setSel(new Set()); list.reload(); }
   };
 
@@ -66,11 +74,14 @@ export default function Apps({ sub }) {
         <div class="card pad"><${Stat} label=${t('Mağaza uygulaması', 'Store apps')} value=${list.data ? num(list.data.store) : '–'} /></div>
         <div class="card pad"><${Stat} label=${t('Gereksiz olabilir', 'Possibly unneeded')} value=${list.data ? num(list.data.bloat) : '–'} tone=${list.data && list.data.bloat ? 'warn' : null} /></div>
       </div>
+      ${items.some((a) => /onedrive/i.test(a.name)) && html`<${Banner} tone="info" icon="info" action=${html`<${Btn} size="sm" onClick=${() => go('tweaks/onedrive.uninstall')}>${t('OneDrive ayarına git', 'Go to the OneDrive tweak')}<//>`}>
+        ${t('OneDrive\'ı kaldırmak "Windows Ayarları" sayfasındaki bir ayardır: tam olarak neyin değiştiğini gösterir ve geri alınabilir.', 'Uninstalling OneDrive is a tweak on the Windows Tweaks page: it shows exactly what changes and can be undone.')}<//>`}
       <${JobBar} job=${measure.job} onCancel=${measure.cancel} />
       <${JobBar} job=${uninstall.job} />
       ${results && html`<${Card} title=${t('Kaldırma sonucu', 'Uninstall result')} icon="check" actions=${html`<${Btn} size="sm" kind="ghost" icon="x" onClick=${() => setResults(null)} />`} flush>
         ${results.results.map((r) => html`<div key=${r.id} class="item">
-          <div class="grow"><div class="t">${r.name}</div>${r.error && html`<div class="s bad">${r.error}</div>`}</div>
+          <div class="grow"><div class="t">${r.name}</div>${r.error && html`<div class="s bad">${r.error}</div>`}
+            ${r.newUsers && html`<div class="s muted">${{ removed: t('Yeni kullanıcı hesapları için de kaldırıldı.', 'Also removed for new user accounts.'), 'not-provisioned': t('Yeni hesaplara zaten yüklenmiyor.', 'Not preinstalled for new accounts anyway.'), 'needs-admin': t('Yeni hesaplar için kaldırma yönetici yetkisi ister: atlandı.', 'Removal for new accounts needs administrator rights: skipped.'), failed: t('Yeni hesaplar için kaldırılamadı.', 'Could not be removed for new accounts.'), simulated: t('Simülasyon: yeni hesaplar için de kaldırılırdı.', 'Simulation: would also be removed for new accounts.') }[r.newUsers] || ''}</div>`}</div>
           <${Chip} tone=${{ removed: 'good', failed: 'bad', simulated: 'acc', cancelled: null, unknown: 'warn' }[r.status]}>${{ removed: t('Kaldırıldı', 'Removed'), failed: t('Başarısız', 'Failed'), simulated: t('Simülasyon', 'Simulated'), cancelled: t('İptal edildi', 'Cancelled'), unknown: t('Belirsiz', 'Unclear') }[r.status]}<//>
           ${r.leftoversAvailable && html`<${Btn} size="sm" icon="search" onClick=${() => setLeftovers({ id: r.id, name: r.name })}>${t('Artıkları tara', 'Scan leftovers')}<//>`}
         </div>`)}
@@ -96,13 +107,14 @@ export default function Apps({ sub }) {
         ${sel.size > 0 && html`<div class="card pad row wrap">
           <b>${t(`${sel.size} uygulama seçili`, `${sel.size} apps selected`)}</b>
           <label class="row gap-s small muted">${t('Mümkünse sessiz kaldır', 'Silent when possible')}<${Switch} on=${silent} onChange=${setSilent} /></label>
+          ${items.some((a) => sel.has(a.id) && a.kind === 'store') && html`<label class="row gap-s small muted" title=${info && info.elevated ? '' : t('Yönetici yetkisi gerekir', 'Needs administrator rights')}>${t('Yeni kullanıcı hesapları için de kaldır (Mağaza)', 'Also remove for new user accounts (Store)')}<${Switch} on=${forNewUsers && !!(info && info.elevated)} disabled=${!(info && info.elevated)} onChange=${setForNewUsers} /></label>`}
           <div class="sp row gap-s"><${Btn} kind="ghost" onClick=${() => setSel(new Set())}>${t('Seçimi kaldır', 'Clear')}<//><${Btn} kind="danger" icon="trash" onClick=${run}>${t('Kaldır', 'Uninstall')}<//></div>
         </div>`}
         <div class="card">${list.data === undefined ? html`<div style=${{ padding: '16px' }}><${Loading} lines=${10} /></div>` : html`<${Table} rows=${rows} rowKey="id" initialSort=${{ id: 'name', dir: 'asc' }} maxHeight="calc(100vh - 420px)" columns=${[
           { id: 'sel', label: '', class: 'shrink', render: (a) => html`<${Check} checked=${sel.has(a.id)} disabled=${!a.removable} onChange=${(on) => { const n = new Set(sel); if (on) n.add(a.id); else n.delete(a.id); setSel(n); }} />` },
           { id: 'name', label: t('Ad', 'Name'), sort: (a) => a.name.toLowerCase(), render: (a) => html`<div class="row"><${FileIcon} path=${a.icon} fallback=${a.kind === 'store' ? 'windows' : 'package'} />
             <div style=${{ minWidth: 0 }}><div class="b ell">${a.name}</div><div class="tiny dim ell">${a.publisher || ''}${a.version ? ' · ' + a.version : ''}</div>
-            ${a.bloat && html`<div class="tiny warn">${a.bloatReason}</div>`}</div></div>` },
+            ${a.bloat && html`<div class="tiny warn">${a.bloatReason}</div>`}${a.bloatWarning && html`<div class="tiny warn">${a.bloatWarning}</div>`}</div></div>` },
           { id: 'kind', label: t('Tür', 'Kind'), sort: true, class: 'shrink', render: (a) => html`<${Chip}>${a.kind === 'store' ? t('Mağaza', 'Store') : t('Masaüstü', 'Desktop')}<//>${!a.removable && html` <${Chip}>${t('Sistem', 'System')}<//>`}` },
           { id: 'sizeBytes', label: t('Boyut', 'Size'), num: true, sort: true, class: 'shrink', render: (a) => (a.sizeBytes ? html`${bytes(a.sizeBytes)}${a.sizeSource === 'measured' ? '' : html`<span class="dim tiny"> *</span>`}` : html`<span class="dim">–</span>`) },
           { id: 'installed', label: t('Kurulum', 'Installed'), sort: (a) => (a.installed ? +new Date(a.installed) : 0), class: 'shrink', render: (a) => (a.installed ? date(a.installed) : '–') },

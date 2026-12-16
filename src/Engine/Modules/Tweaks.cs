@@ -36,27 +36,80 @@ public sealed class TweakDef
     public Action<ChangeScope>? Revert { get; init; }
     public int MinBuild { get; init; }
     public string[] Presets { get; init; } = [];
+    /// <summary>
+    /// Which Windows editions honor the setting: all | pro (Pro, Enterprise, Education; Home ignores it) | enterprise (Enterprise/Education only).
+    /// The tweak is still listed on other editions, but flagged as having no effect there.
+    /// </summary>
+    public string Edition { get; init; } = "all";
+    /// <summary>When set, the tweak is only listed if this returns true (third-party software or a feature that may not be installed).</summary>
+    public Func<bool>? Present { get; init; }
+    /// <summary>Scheduled tasks found at runtime (for example every task whose name starts with a vendor prefix).</summary>
+    public Func<string[]>? DynamicTasks { get; init; }
+    /// <summary>A caution shown before the tweak is applied, and a runtime-computed one for this PC.</summary>
+    public LText? Warning { get; init; }
+    public Func<LText?>? RuntimeWarning { get; init; }
+    /// <summary>What a custom Apply changes, for the "what exactly changes" list.</summary>
+    public string[] CustomChanges { get; init; } = [];
 
     public RegOp[] AllOps() => DynamicOps is null ? Ops : [.. Ops, .. DynamicOps()];
+    public string[] AllTasks() => DynamicTasks is null ? Tasks : [.. Tasks, .. DynamicTasks()];
 }
 
 public sealed class TweakService
 {
     private const string Adv = @"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
     private const string Cdm = @"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager";
+    private const string EdgePol = @"HKLM\SOFTWARE\Policies\Microsoft\Edge";
+    private const string WinPol = @"HKLM\SOFTWARE\Policies\Microsoft\Windows";
+    private const string PaintPol = @"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Paint";
+    private const string UserWinPol = @"HKCU\Software\Policies\Microsoft\Windows";
+    private const string WuPol = @"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
     private const string ClassicMenu = @"HKCU\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}";
 
     private readonly ChangeJournal _journal;
     private readonly DataStore _store;
     private readonly List<TweakDef> _catalog;
     private readonly int _build;
+    private readonly Func<bool> _elevated;
+    private readonly Dictionary<string, (bool? Enabled, long At)> _taskCache = new(StringComparer.OrdinalIgnoreCase);
 
-    public TweakService(ChangeJournal journal, DataStore store)
+    /// <summary>Windows edition family: home | pro | enterprise | unknown (when it cannot be read).</summary>
+    public string EditionClass { get; }
+    public string EditionName { get; }
+    /// <summary>Tests only: list tweaks for software that is not installed.</summary>
+    internal bool AssumePresent { get; set; }
+
+    public TweakService(ChangeJournal journal, DataStore store, Func<bool>? isElevated = null, int? build = null, string? editionId = null)
     {
         _journal = journal; _store = store;
-        _build = int.TryParse(Reg.GetStr(@"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuild"), out var b) ? b : Environment.OSVersion.Version.Build;
+        _elevated = isElevated ?? (() => Elevation.IsElevated);
+        _build = build ?? (int.TryParse(Reg.GetStr(@"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuild"), out var b) ? b : Environment.OSVersion.Version.Build);
+        EditionName = editionId ?? Reg.GetStr(@"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "EditionID") ?? "";
+        EditionClass = ClassifyEdition(EditionName);
         _catalog = Catalog();
+        _journal.RegisterUndo("onedrive.uninstall", OneDriveOps.UndoUninstall);
+        _journal.RegisterUndo("onedrive.newusers", OneDriveOps.UndoNewUsers);
     }
+
+    /// <summary>EditionID ("Core", "Professional", "Enterprise", "Education"...) to home | pro | enterprise | unknown.</summary>
+    public static string ClassifyEdition(string? editionId)
+    {
+        if (string.IsNullOrWhiteSpace(editionId)) return "unknown";
+        if (editionId.Contains("Enterprise", StringComparison.OrdinalIgnoreCase) || editionId.Contains("Education", StringComparison.OrdinalIgnoreCase) || editionId.StartsWith("Server", StringComparison.OrdinalIgnoreCase)) return "enterprise";
+        if (editionId.StartsWith("Core", StringComparison.OrdinalIgnoreCase)) return "home";
+        return "pro";
+    }
+
+    /// <summary>Whether the setting does anything on this PC's edition (unknown editions get the benefit of the doubt).</summary>
+    public bool EffectiveHere(TweakDef t) => t.Edition switch
+    {
+        "pro" => EditionClass != "home",
+        "enterprise" => EditionClass is "enterprise" or "unknown",
+        _ => true,
+    };
+
+    public IReadOnlyList<TweakDef> Items => _catalog;
+    public TweakDef? Find(string id) => _catalog.FirstOrDefault(t => t.Id == id);
 
     private static RegOp D(string path, string name, int on, int? off, bool missingIsOn = false) => new(path, name, RegistryValueKind.DWord, on, off, missingIsOn);
     private static RegOp S(string path, string name, string on, string? off) => new(path, name, RegistryValueKind.String, on, off);
@@ -499,6 +552,387 @@ public sealed class TweakService
             Tradeoff = Loc.T("Sürücü güncellemelerini üreticinin sitesinden kendiniz takip etmeniz gerekir.", "You have to follow driver updates on the manufacturer's site yourself."),
             Ops = [D(@"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate", "ExcludeWUDriversInQualityUpdate", 1, null)],
         },
+
+        // ============================================================ AI (Copilot, Click to Do, Paint, Notepad)
+        // Policies below are read by Windows or the app itself. "pro" = documented for Pro/Enterprise/Education, ignored on Home.
+        new()
+        {
+            Id = "ai.copilot", Category = "ai", Presets = ["privacy"], MinBuild = 22621,
+            Title = Loc.T("Windows Copilot'u kapat (ilke)", "Turn off Windows Copilot (policy)"),
+            Description = Loc.T("Copilot'u kullanıcı ilkesi değeriyle devre dışı bırakır; Home dahil çalışır. Yeni Windows sürümlerinde Copilot ayrı bir uygulamadır: tamamen kurtulmak için Copilot uygulamasını Uygulamalar sayfasından da kaldırın.",
+                                "Disables Copilot with a per-user policy value; works on Home too. On recent Windows versions Copilot is a separate app: to get rid of it completely, also remove the Copilot app on the Apps page."),
+            Ops = [D(UserWinPol + @"\WindowsCopilot", "TurnOffWindowsCopilot", 1, null)],
+        },
+        new()
+        {
+            Id = "ai.edgecopilot", Category = "ai", Admin = true,
+            Title = Loc.T("Edge'deki Copilot'u ve sayfa içeriği paylaşımını kapat", "Turn off Copilot and page-content sharing in Edge"),
+            Description = Loc.T("Edge araç çubuğundaki Microsoft 365 Copilot simgesini kaldırır ve Edge'in açık sayfanın içeriğini Copilot'a göndermesini engeller. Edge ilkeleri her Windows sürümünde çalışır; Edge \"kuruluşunuz tarafından yönetiliyor\" notunu gösterebilir.",
+                                "Removes the Microsoft 365 Copilot icon from Edge's toolbar and stops Edge from sending the open page's content to Copilot. Edge policies work on every Windows edition; Edge may show a \"managed by your organization\" note."),
+            Ops = [D(EdgePol, "Microsoft365CopilotChatIconEnabled", 0, null), D(EdgePol, "DiscoverPageContextEnabled", 0, null)],
+        },
+        new()
+        {
+            Id = "ai.clicktodo", Category = "ai", MinBuild = 26100,
+            Title = Loc.T("Click to Do'yu kapat", "Turn off Click to Do"),
+            Description = Loc.T("Ekrandaki metin ve görseller üzerinde yapay zekâ eylemleri sunan Click to Do'yu (Win+tıklama) ilke değeriyle kapatır. Yalnızca Click to Do bulunan Windows 11 24H2+ sürümlerinde anlamlıdır.",
+                                "Turns off Click to Do (Win+click), which offers AI actions on text and images on screen, with a policy value. Only meaningful on Windows 11 24H2+ builds that include Click to Do."),
+            Ops = [D(UserWinPol + @"\WindowsAI", "DisableClickToDo", 1, null)],
+        },
+        new()
+        {
+            Id = "ai.paint", Category = "ai", Admin = true, Evidence = TweakEvidence.Situational,
+            Title = Loc.T("Paint'teki yapay zekâ özelliklerini kapat", "Turn off AI features in Paint"),
+            Description = Loc.T("Paint'in Image Creator, Cocreator ve Üretken Dolgu (Generative Fill) özelliklerini ilke değerleriyle kapatır. Bu özellikler Paint'in yeni sürümlerinde bulunur; Paint sürümünüzde yoksa değişikliğin görünür bir etkisi olmaz.",
+                                "Turns off Paint's Image Creator, Cocreator and Generative Fill with policy values. These exist in recent Paint versions; if your Paint does not have them the change has no visible effect."),
+            // Paint reads its policies from the CurrentVersion\Policies key, not from SOFTWARE\Policies (Policy CSP WindowsAI, Paint group).
+            Ops = [D(PaintPol, "DisableImageCreator", 1, null), D(PaintPol, "DisableCocreator", 1, null), D(PaintPol, "DisableGenerativeFill", 1, null)],
+        },
+        new()
+        {
+            Id = "ai.notepad", Category = "ai", Admin = true, Evidence = TweakEvidence.Situational,
+            Title = Loc.T("Not Defteri'ndeki yapay zekâ (Yeniden Yaz) özelliğini kapat", "Turn off AI (Rewrite) in Notepad"),
+            Description = Loc.T("Not Defteri'nin Yeniden Yaz, Özetle ve Yaz gibi yapay zekâ özelliklerini ilke değeriyle kapatır. Not Defteri'nin sürümünüzde bu özellikler yoksa etkisi olmaz.",
+                                "Turns off Notepad's AI features (Rewrite, Summarize, Write) with a policy value. If your Notepad version does not have them, nothing changes."),
+            // Microsoft's Notepad ADMX ("Disable AI features in Notepad") uses SOFTWARE\Policies\WindowsNotepad, without "Microsoft".
+            Ops = [D(@"HKLM\SOFTWARE\Policies\WindowsNotepad", "DisableAIFeatures", 1, null)],
+        },
+
+        // ============================================================ Microsoft Edge (policies; they work on Home too)
+        new()
+        {
+            Id = "edge.boost", Category = "edge", Admin = true, Evidence = TweakEvidence.Situational,
+            Title = Loc.T("Edge başlangıç hızlandırmasını ve arka planda çalışmayı kapat", "Turn off Edge startup boost and background running"),
+            Description = Loc.T("Edge'in siz kullanmasanız bile oturum açılırken yüklenmesini ve tüm pencereler kapandıktan sonra arka planda çalışmaya devam etmesini engeller. Bellek ve pil tasarrufu sağlar.",
+                                "Stops Edge from preloading at sign-in even when you do not use it, and from running on in the background after its windows are closed. Saves memory and battery."),
+            Tradeoff = Loc.T("Edge'in ilk açılışı biraz daha yavaş olur.", "Edge's first launch is slightly slower."),
+            Ops = [D(EdgePol, "StartupBoostEnabled", 0, null), D(EdgePol, "BackgroundModeEnabled", 0, null)],
+        },
+        new()
+        {
+            Id = "edge.shopping", Category = "edge", Admin = true,
+            Title = Loc.T("Edge alışveriş yardımcısını ve Rewards'ı kapat", "Turn off Edge's shopping assistant and Rewards"),
+            Description = Loc.T("Edge'in alışveriş sitelerinde kupon ve fiyat karşılaştırma önerileri göstermesini ve Microsoft Rewards tanıtımlarını kaldırır.", "Removes Edge's coupon and price-comparison prompts on shopping sites and the Microsoft Rewards promotions."),
+            Ops = [D(EdgePol, "EdgeShoppingAssistantEnabled", 0, null), D(EdgePol, "ShowMicrosoftRewards", 0, null)],
+        },
+        new()
+        {
+            Id = "edge.sidebar", Category = "edge", Admin = true,
+            Title = Loc.T("Edge kenar çubuğunu (Hubs) kapat", "Turn off Edge's sidebar (Hubs)"),
+            Description = Loc.T("Edge'in sağ kenarındaki arama, alışveriş, araçlar ve Copilot simgelerini içeren kenar çubuğunu kapatır.", "Turns off the sidebar on Edge's right edge with its search, shopping, tools and Copilot icons."),
+            Ops = [D(EdgePol, "HubsSidebarEnabled", 0, null)],
+        },
+        new()
+        {
+            Id = "edge.ads", Category = "edge", Admin = true,
+            Title = Loc.T("Edge'deki \"web deneyiminizi kişiselleştirin\" ve reklamları kapat", "Turn off Edge's \"personalize your web experience\" and ads"),
+            Description = Loc.T("Edge'in gezinme geçmişinizi reklam ve öneri kişiselleştirmesi için kullanmasını, yeni sekmedeki haber/reklam akışını ve öneri kutularını kapatır.",
+                                "Stops Edge from using your browsing history to personalize ads and suggestions, and turns off the news/ad feed and recommendation boxes on the new tab page."),
+            Ops = [D(EdgePol, "PersonalizationReportingEnabled", 0, null), D(EdgePol, "SpotlightExperiencesAndRecommendationsEnabled", 0, null), D(EdgePol, "NewTabPageContentEnabled", 0, null), D(EdgePol, "ShowRecommendationsEnabled", 0, null)],
+        },
+        new()
+        {
+            Id = "edge.firstrun", Category = "edge", Admin = true,
+            Title = Loc.T("Edge ilk çalıştırma ve tanıtım ekranlarını kapat", "Turn off Edge's first-run and promotional screens"),
+            Description = Loc.T("Edge'in ilk açılıştaki karşılama sihirbazını, tanıtım sekmelerini ve \"varsayılan tarayıcı yapın\" hatırlatmasını gizler.", "Hides Edge's first-run welcome wizard, promotional tabs and the \"make Edge your default browser\" reminder."),
+            Ops = [D(EdgePol, "HideFirstRunExperience", 1, null), D(EdgePol, "PromotionalTabsEnabled", 0, null), D(EdgePol, "DefaultBrowserSettingEnabled", 0, null)],
+        },
+
+        // ============================================================ promoted apps / consumer features
+        new()
+        {
+            Id = "consumer.promoted", Category = "privacy", Presets = ["essentials", "privacy", "lean"],
+            Title = Loc.T("Tanıtım içeriği ve önerilen uygulama akışını kapat (tüm sürümler)", "Turn off the promoted content and suggested apps feed (all editions)"),
+            Description = Loc.T("Windows'un Microsoft Mağazası'ndan tanıtım amaçlı içerik çekmesini ve Başlat, Ayarlar ve bildirimlerde öneri göstermesini durduran kullanıcı ayarları. \"Başlat önerileri\" ayarının kapsamadığı değerleri kapatır; Home dahil her sürümde çalışır.",
+                                "Per-user settings that stop Windows from pulling promotional content from the Microsoft Store and showing suggestions in Start, Settings and notifications. Covers the values the \"Start suggestions\" tweak does not; works on every edition including Home."),
+            Ops =
+            [
+                D(Cdm, "ContentDeliveryAllowed", 0, 1), D(Cdm, "FeatureManagementEnabled", 0, 1), D(Cdm, "SubscribedContentEnabled", 0, 1), D(Cdm, "PreInstalledAppsEverEnabled", 0, 1),
+                D(Cdm, "SubscribedContent-314559Enabled", 0, 1), D(Cdm, "SubscribedContent-314563Enabled", 0, 1), D(Cdm, "SubscribedContent-338381Enabled", 0, 1),
+                D(Cdm, "SubscribedContent-346480Enabled", 0, 1), D(Cdm, "SubscribedContent-353698Enabled", 0, 1),
+            ],
+        },
+        new()
+        {
+            Id = "consumer.policy", Category = "privacy", Admin = true, Edition = "enterprise",
+            Title = Loc.T("Windows tüketici özelliklerini ilkeyle kapat", "Turn off Windows consumer features by policy"),
+            Description = Loc.T("Windows'un tanıtım uygulamalarını otomatik kurmasını ve bulut tabanlı önerileri Grup İlkesi ile engeller. Microsoft bu ilkeyi yalnızca Enterprise ve Education sürümlerinde uygular; Home ve Pro bunu yok sayar. Bu sürümlerde \"Tanıtım içeriği ve önerilen uygulama akışını kapat\" ayarı işe yarar.",
+                                "Blocks Windows from silently installing promoted apps and cloud-based suggestions with Group Policy. Microsoft applies this policy on Enterprise and Education only; Home and Pro ignore it. On those editions the \"Turn off the promoted content feed\" tweak does the work."),
+            Ops = [D(WinPol + @"\CloudContent", "DisableWindowsConsumerFeatures", 1, null), D(WinPol + @"\CloudContent", "DisableConsumerAccountStateContent", 1, null), D(WinPol + @"\CloudContent", "DisableCloudOptimizedContent", 1, null)],
+        },
+
+        // ============================================================ Start menu
+        new()
+        {
+            Id = "start.recommended", Category = "start", Admin = true, MinBuild = 22000, Edition = "enterprise", Restart = "explorer",
+            Title = Loc.T("Başlat'taki \"Önerilen\" bölümünü gizle", "Hide the \"Recommended\" section in Start"),
+            Description = Loc.T("Başlat menüsünden son dosyalar ve önerilen uygulamalar bölümünü kaldırır. Microsoft bu ilkeyi yalnızca Enterprise ve Education'da uygular; Home ve Pro'da yok sayılır. Orada \"Son açılan öğeleri gizle\" ve \"Başlat önerileri\" ayarları listeyi boşaltır.",
+                                "Removes the recent files and recommended apps section from Start. Microsoft applies this policy on Enterprise and Education only; Home and Pro ignore it. There, \"Hide recently opened items\" and \"Start suggestions\" empty the list instead."),
+            Ops = [D(WinPol + @"\Explorer", "HideRecommendedSection", 1, null)],
+        },
+        new()
+        {
+            Id = "start.recentfiles", Category = "start", Presets = ["privacy"], MinBuild = 22000,
+            Title = Loc.T("Başlat, Gezgin ve Atlama Listeleri'nde son açılan öğeleri gizle", "Hide recently opened items in Start, Explorer and Jump Lists"),
+            Description = Loc.T("Windows'un son açtığınız dosyaları izleyip Başlat'ın \"Önerilen\" bölümünde, Dosya Gezgini'nde ve Atlama Listeleri'nde göstermesini durdurur. Home dahil her sürümde çalışır.",
+                                "Stops Windows from tracking the files you open and listing them in Start's Recommended section, File Explorer and Jump Lists. Works on every edition including Home."),
+            Tradeoff = Loc.T("\"Son kullanılanlar\" listeleri boş kalır.", "\"Recent\" lists stay empty."),
+            Ops = [D(Adv, "Start_TrackDocs", 0, 1)],
+        },
+        new()
+        {
+            Id = "start.accountnotif", Category = "start", MinBuild = 22000,
+            Title = Loc.T("Başlat'taki hesap bildirimlerini kapat", "Turn off account notifications in Start"),
+            Description = Loc.T("Başlat menüsündeki hesap menüsünde çıkan \"Microsoft hesabınızı yedekleyin\", OneDrive ve Microsoft 365 hatırlatmalarını gizler.", "Hides the \"back up your Microsoft account\", OneDrive and Microsoft 365 prompts shown in Start's account menu."),
+            Ops = [D(Adv, "Start_AccountNotifications", 0, 1)],
+        },
+        new()
+        {
+            Id = "start.apps", Category = "start", Admin = true, Edition = "pro", Restart = "explorer",
+            Title = Loc.T("Başlat'taki \"Yeni eklenen uygulamalar\" listesini gizle", "Hide \"Recently added apps\" in Start"),
+            Description = Loc.T("Başlat'ta yeni kurulan uygulamaları öne çıkaran listeyi Grup İlkesi ile gizler. Pro, Enterprise ve Education'da çalışır; Home yok sayar. \"En çok kullanılanlar\" listesi için \"Uygulama başlatma takibini kapat\" ayarı her sürümde çalışır.",
+                                "Hides the list that highlights newly installed apps in Start, using Group Policy. Works on Pro, Enterprise and Education; Home ignores it. For the \"Most used\" list, the \"Turn off app launch tracking\" tweak works on every edition."),
+            Ops = [D(WinPol + @"\Explorer", "HideRecentlyAddedApps", 1, null)],
+        },
+
+        // ============================================================ taskbar
+        new()
+        {
+            Id = "taskbar.copilot", Category = "explorer", MinBuild = 22621, Evidence = TweakEvidence.Cosmetic, Restart = "explorer",
+            Title = Loc.T("Görev çubuğundaki Copilot düğmesini gizle", "Hide the Copilot button on the taskbar"),
+            Description = Loc.T("Görev çubuğundan Copilot düğmesini kaldırır. Kullanıcı ayarıdır, Home dahil her sürümde çalışır; Copilot'u kapatmaz, yalnızca düğmeyi gizler.", "Removes the Copilot button from the taskbar. A per-user setting that works on every edition including Home; it hides the button, it does not turn Copilot off."),
+            Ops = [D(Adv, "ShowCopilotButton", 0, 1)],
+        },
+        new()
+        {
+            Id = "taskbar.search", Category = "explorer", MinBuild = 22000, Evidence = TweakEvidence.Cosmetic, Restart = "explorer",
+            Title = Loc.T("Görev çubuğu arama kutusunu yalnızca simgeye indir", "Reduce the taskbar search box to an icon"),
+            Description = Loc.T("Görev çubuğundaki geniş arama kutusunu küçük bir arama simgesine çevirir. Arama Win tuşuyla ve simgeyle yine açılır. Tamamen gizlemek için Ayarlar > Kişiselleştirme > Görev çubuğu'nu kullanın.",
+                                "Turns the wide search box on the taskbar into a small search icon. Search still opens with the Windows key and the icon. To hide it completely use Settings > Personalization > Taskbar."),
+            Ops = [D(@"HKCU\Software\Microsoft\Windows\CurrentVersion\Search", "SearchboxTaskbarMode", 1, 2)],
+        },
+        new()
+        {
+            Id = "taskbar.chat", Category = "explorer", MinBuild = 22000, Evidence = TweakEvidence.Cosmetic, Restart = "explorer",
+            Title = Loc.T("Görev çubuğundaki Sohbet (Teams) simgesini gizle", "Hide the Chat (Teams) icon on the taskbar"),
+            Description = Loc.T("Windows 11'in ilk sürümlerindeki Sohbet/Teams düğmesini görev çubuğundan kaldırır. Yeni sürümlerde bu düğme zaten yoktur.", "Removes the Chat/Teams button that early Windows 11 versions put on the taskbar. Newer versions no longer have it."),
+            Ops = [D(Adv, "TaskbarMn", 0, 1)],
+        },
+
+        // ============================================================ Explorer navigation pane
+        new()
+        {
+            Id = "explorer.nav.onedrive", Category = "explorer", Restart = "explorer", Evidence = TweakEvidence.Cosmetic,
+            Title = Loc.T("OneDrive'ı Gezgin gezinti bölmesinden kaldır", "Remove OneDrive from the Explorer navigation pane"),
+            Description = Loc.T("Dosya Gezgini'nin sol bölmesindeki OneDrive girişini gizler. OneDrive'ın kendisi etkilenmez; dosyalarınıza yine kullanıcı klasörünüzden ulaşırsınız.", "Hides the OneDrive entry in File Explorer's left pane. OneDrive itself is not affected; your files are still reachable from your user folder."),
+            Ops = [D(@"HKCU\Software\Classes\CLSID\{018D5C66-4533-4307-9B53-224DE2ED1FE6}", "System.IsPinnedToNameSpaceTree", 0, 1), D(@"HKCU\Software\Classes\Wow6432Node\CLSID\{018D5C66-4533-4307-9B53-224DE2ED1FE6}", "System.IsPinnedToNameSpaceTree", 0, 1)],
+        },
+        new()
+        {
+            Id = "explorer.nav.gallery", Category = "explorer", MinBuild = 22631, Restart = "explorer", Evidence = TweakEvidence.Cosmetic,
+            Title = Loc.T("Galeri'yi Gezgin gezinti bölmesinden kaldır", "Remove Gallery from the Explorer navigation pane"),
+            Description = Loc.T("Dosya Gezgini'nin sol bölmesindeki Galeri girişini gizler. Resimler klasörünüz etkilenmez.", "Hides the Gallery entry in File Explorer's left pane. Your Pictures folder is not affected."),
+            Ops = [D(@"HKCU\Software\Classes\CLSID\{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}", "System.IsPinnedToNameSpaceTree", 0, 1)],
+        },
+        new()
+        {
+            Id = "explorer.nav.home", Category = "explorer", MinBuild = 22621, Restart = "explorer", Evidence = TweakEvidence.Cosmetic,
+            Title = Loc.T("Ana Sayfa'yı Gezgin gezinti bölmesinden kaldır", "Remove Home from the Explorer navigation pane"),
+            Description = Loc.T("Dosya Gezgini'nin sol bölmesindeki Ana Sayfa girişini gizler. Gezgin'i \"Bu bilgisayar\" ile açma ayarıyla birlikte kullanışlıdır. Bazı Windows sürümleri bu değeri kullanıcı düzeyinde yok sayabilir.",
+                                "Hides the Home entry in File Explorer's left pane. Pairs well with opening Explorer to \"This PC\". Some Windows builds may ignore this value at user level."),
+            Ops = [D(@"HKCU\Software\Classes\CLSID\{f874310e-b6b7-47dc-bc84-b9e6b38f5903}", "System.IsPinnedToNameSpaceTree", 0, 1)],
+        },
+        new()
+        {
+            Id = "explorer.syncads", Category = "explorer", Presets = ["essentials", "privacy"],
+            Title = Loc.T("Dosya Gezgini'ndeki eşitleme sağlayıcısı reklamlarını kapat", "Turn off sync provider ads in File Explorer"),
+            Description = Loc.T("Dosya Gezgini'nin üstünde çıkan OneDrive ve Microsoft 365 tanıtım şeritlerini gizler.", "Hides the OneDrive and Microsoft 365 promotion banners shown at the top of File Explorer."),
+            Ops = [D(Adv, "ShowSyncProviderNotifications", 0, 1)],
+        },
+
+        // ============================================================ more privacy
+        new()
+        {
+            Id = "privacy.location", Category = "privacy", Admin = true, Risk = TweakRisk.Moderate,
+            Title = Loc.T("Konum hizmetlerini kapat", "Turn off location services"),
+            Description = Loc.T("Tüm uygulamaların ve Windows'un konumunuza erişmesini engeller (Ayarlar'daki ana konum anahtarı ve ilke). Bilgisayar dışarıdan konum alamaz.", "Blocks all apps and Windows from reading your location (the master location switch in Settings plus the policy)."),
+            Tradeoff = Loc.T("Haritalar, hava durumu, \"Cihazımı bul\" ve otomatik saat dilimi çalışmaz.", "Maps, weather, Find my device and automatic time zone stop working."),
+            Ops =
+            [
+                S(@"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location", "Value", "Deny", "Allow"),
+                D(WinPol + @"\LocationAndSensors", "DisableLocation", 1, null),
+            ],
+        },
+        new()
+        {
+            Id = "privacy.finddevice", Category = "privacy", Admin = true, Risk = TweakRisk.Moderate,
+            Title = Loc.T("\"Cihazımı bul\"u kapat", "Turn off Find my device"),
+            Description = Loc.T("Windows'un cihazınızın konumunu Microsoft hesabınıza düzenli bildirmesini durdurur.", "Stops Windows from regularly reporting the device's location to your Microsoft account."),
+            Tradeoff = Loc.T("Kaybolan ya da çalınan bilgisayarı hesabınızdan bulamazsınız.", "You cannot locate a lost or stolen PC from your account."),
+            Ops = [D(@"HKLM\SOFTWARE\Policies\Microsoft\FindMyDevice", "AllowFindMyDevice", 0, null)],
+        },
+        new()
+        {
+            Id = "privacy.speech", Category = "privacy", Presets = ["privacy"],
+            Title = Loc.T("Çevrimiçi konuşma tanımayı kapat", "Turn off online speech recognition"),
+            Description = Loc.T("Sesli yazma ve Windows'un sesli komutlarının ses kayıtlarını Microsoft'un bulut hizmetine göndermesini engeller. Kullanıcı ayarıdır, Home'da da çalışır.", "Stops voice typing and Windows voice commands from sending your audio to Microsoft's cloud service. A per-user setting; works on Home too."),
+            Tradeoff = Loc.T("Win+H ile sesli yazma ve bulut tabanlı sesli komutlar çalışmaz.", "Voice typing (Win+H) and cloud-based voice commands stop working."),
+            Ops = [D(@"HKCU\Software\Microsoft\Speech_OneCore\Settings", "OnlineSpeechPrivacyHasAccepted", 0, null)],
+        },
+        new()
+        {
+            Id = "privacy.inputdiag", Category = "privacy", Presets = ["privacy"],
+            Title = Loc.T("Yazma ve mürekkep tanılama verisini kapat", "Turn off inking and typing diagnostics"),
+            Description = Loc.T("\"Mürekkep ve yazma tanımayı geliştir\" seçeneğini kapatır: yazı örneklerinizin Microsoft'a gönderilmesini durdurur. \"Yazma ve mürekkep kişiselleştirmesi\" ayarını tamamlar.", "Turns off \"Improve inking and typing recognition\": stops samples of what you write from being sent to Microsoft. Complements the inking and typing personalization tweak."),
+            Ops = [D(@"HKCU\Software\Microsoft\Input\TIPC", "Enabled", 0, 1)],
+        },
+        new()
+        {
+            Id = "privacy.spotlight", Category = "privacy", Presets = ["privacy"],
+            Title = Loc.T("Windows Spotlight'ı kapat", "Turn off Windows Spotlight"),
+            Description = Loc.T("Kilit ekranı ve masaüstündeki Spotlight görsellerini ve üçüncü taraf önerilerini kapatır. Kilit ekranı değeri Home dahil her sürümde çalışır; ilke değerleri Pro ve üstünde dikkate alınır, Home'da zararsızdır ama etkisizdir.",
+                                "Turns off Spotlight pictures on the lock screen and desktop and third-party suggestions. The lock screen value works on every edition including Home; the policy values are honored on Pro and above and are harmless but ineffective on Home."),
+            Ops =
+            [
+                D(Cdm, "RotatingLockScreenEnabled", 0, 1), D(UserWinPol + @"\CloudContent", "DisableWindowsSpotlightFeatures", 1, null),
+                D(UserWinPol + @"\CloudContent", "DisableSpotlightCollectionOnDesktop", 1, null), D(UserWinPol + @"\CloudContent", "DisableThirdPartySuggestions", 1, null),
+            ],
+        },
+        new()
+        {
+            Id = "privacy.wifisense", Category = "privacy", Admin = true, Evidence = TweakEvidence.Minimal,
+            Title = Loc.T("Önerilen açık hotspot'lara otomatik bağlanmayı kapat", "Stop automatic connection to suggested open hotspots"),
+            Description = Loc.T("Wi-Fi Algılama (Wi-Fi Sense) Windows 10'un 1803 sürümünde kaldırıldı; bu ayar yalnızca kalan \"önerilen hotspot'lara bağlan\" davranışını kapatır. Etkisi tartışmalıdır, dürüst olmak için listede.",
+                                "Wi-Fi Sense was removed in Windows 10 version 1803; this only turns off the remaining \"connect to suggested hotspots\" behavior. The effect is disputed; listed for the sake of honesty."),
+            Ops = [D(@"HKLM\SOFTWARE\Microsoft\WcmSvc\wifinetworkmanager\config", "AutoConnectAllowedOEM", 0, null)],
+        },
+        new()
+        {
+            Id = "privacy.wer", Category = "privacy", Admin = true,
+            Title = Loc.T("Windows Hata Bildirimi'ni kapat", "Turn off Windows Error Reporting"),
+            Description = Loc.T("Uygulama çökmelerinde Microsoft'a hata raporu gönderilmesini ve ilgili zamanlanmış görevi kapatır.", "Stops crash reports from being sent to Microsoft when an app fails, and disables the related scheduled task."),
+            Tradeoff = Loc.T("Windows çökme için çözüm bulduğunda sizi uyaramaz. Yerel olay günlükleri etkilenmez.", "Windows cannot tell you when it finds a fix for a crash. Local event logs are unaffected."),
+            Ops = [D(WinPol + @"\Windows Error Reporting", "Disabled", 1, null)],
+            Tasks = [@"\Microsoft\Windows\Windows Error Reporting\QueueReporting"],
+        },
+        new()
+        {
+            Id = "privacy.maps", Category = "privacy", Admin = true, Evidence = TweakEvidence.Situational,
+            Title = Loc.T("Çevrimdışı haritaların otomatik güncellenmesini kapat", "Turn off automatic offline map updates"),
+            Description = Loc.T("Windows'un indirilmiş haritaları arka planda güncellemesini durdurur; gereksiz ağ trafiği ve konum bağlantılı istekleri azaltır.", "Stops Windows from updating downloaded maps in the background; reduces needless network traffic and location-linked requests."),
+            Ops = [D(@"HKLM\SYSTEM\Maps", "AutoUpdateEnabled", 0, 1)],
+        },
+
+        // ============================================================ more telemetry (scheduled tasks; missing ones are skipped quietly)
+        new()
+        {
+            Id = "telemetry.tasks", Category = "telemetry", Presets = ["privacy"], Admin = true, Evidence = TweakEvidence.Situational,
+            Title = Loc.T("Diğer telemetri görevlerini kapat", "Turn off the other telemetry scheduled tasks"),
+            Description = Loc.T("Kullanım istatistiği ve disk tanılama verisi toplayan zamanlanmış görevleri kapatır: Kernel CEIP, Bluetooth SQM, ProgramDataUpdater, Autochk Proxy ve Disk Tanılama Veri Toplayıcı. Yalnızca bu bilgisayarda bulunan görevler değiştirilir; olmayanlar sessizce atlanır.",
+                                "Disables the scheduled tasks that gather usage statistics and disk diagnostic data: Kernel CEIP, Bluetooth SQM, ProgramDataUpdater, Autochk Proxy and the Disk Diagnostic data collector. Only tasks that exist on this PC are changed; missing ones are skipped quietly."),
+            Tasks =
+            [
+                @"\Microsoft\Windows\Customer Experience Improvement Program\KernelCeipTask", @"\Microsoft\Windows\Customer Experience Improvement Program\BthSQM",
+                @"\Microsoft\Windows\Application Experience\ProgramDataUpdater", @"\Microsoft\Windows\Autochk\Proxy",
+                @"\Microsoft\Windows\DiskDiagnostic\Microsoft-Windows-DiskDiagnosticDataCollector",
+            ],
+        },
+        new()
+        {
+            Id = "telemetry.feedbacktasks", Category = "telemetry", Presets = ["privacy"], Admin = true,
+            Title = Loc.T("Geri bildirim (Siuf) görevlerini kapat", "Turn off the feedback (Siuf) tasks"),
+            Description = Loc.T("Windows'un geri bildirim isteği ve ilgili veri gönderme görevlerini kapatır. Geri bildirim isteklerini kapatan ayarın arka plan tarafıdır.", "Disables the tasks behind Windows feedback prompts and the related data uploads. The background half of the \"feedback requests\" tweak."),
+            Tasks = [@"\Microsoft\Windows\Feedback\Siuf\DmClient", @"\Microsoft\Windows\Feedback\Siuf\DmClientOnScenarioDownload"],
+        },
+
+        // ============================================================ third-party telemetry (listed only when the software is present)
+        new()
+        {
+            Id = "thirdparty.nvidia", Category = "thirdparty", Presets = ["privacy"], Admin = true, Evidence = TweakEvidence.Situational,
+            Title = Loc.T("NVIDIA telemetrisini kapat", "Turn off NVIDIA telemetry"),
+            Description = Loc.T("NVIDIA sürücüsünün telemetri hizmetini (NvTelemetryContainer), varsa telemetri görevlerini ve denetim masasındaki veri paylaşım tercihini kapatır. Ekran kartı sürücüsünün çalışmasını etkilemez. Yalnızca NVIDIA telemetri hizmeti olan bilgisayarlarda görünür.",
+                                "Disables the NVIDIA driver's telemetry service (NvTelemetryContainer), its telemetry tasks if present and the data-sharing preference in the control panel. Does not affect how the graphics driver works. Listed only on PCs that have the NVIDIA telemetry service."),
+            Ops = [D(@"HKLM\SOFTWARE\NVIDIA Corporation\NvControlPanel2\Client", "OptInOrOutPreference", 0, null)],
+            Service = "NvTelemetryContainer", ServiceOff = "auto",
+            DynamicTasks = () => TaskSched.Names("\\", "NvTm"),
+        },
+        new()
+        {
+            Id = "thirdparty.office", Category = "thirdparty", Presets = ["privacy"], Evidence = TweakEvidence.Situational,
+            Title = Loc.T("Office telemetrisini kapat", "Turn off Office telemetry"),
+            Description = Loc.T("Office 2016 ve sonrasının tanılama verisi göndermesini, kullanım iyileştirme programını, geri bildirim/ekran görüntüsü paylaşımını ve telemetri günlüğünü kullanıcı ilkeleriyle kapatır. Yalnızca Office kurulu bilgisayarlarda görünür. Office bazı ayarlar için \"kuruluşunuz tarafından yönetiliyor\" notu gösterebilir.",
+                                "Turns off diagnostic data for Office 2016 and later, the customer experience program, feedback/screenshot sharing and telemetry logging with per-user policies. Listed only when Office is installed. Office may show a \"managed by your organization\" note for some settings."),
+            Present = ThirdParty.OfficePresent,
+            Ops =
+            [
+                D(@"HKCU\Software\Policies\Microsoft\office\common\clienttelemetry", "sendtelemetry", 3, null),
+                D(@"HKCU\Software\Policies\Microsoft\office\16.0\common", "qmenable", 0, null),
+                D(@"HKCU\Software\Policies\Microsoft\office\16.0\common\feedback", "enabled", 0, null), D(@"HKCU\Software\Policies\Microsoft\office\16.0\common\feedback", "includescreenshot", 0, null),
+                D(@"HKCU\Software\Policies\Microsoft\office\16.0\osm", "enablelogging", 0, null), D(@"HKCU\Software\Policies\Microsoft\office\16.0\osm", "enableupload", 0, null),
+            ],
+        },
+        new()
+        {
+            Id = "thirdparty.pwsh", Category = "thirdparty", Presets = ["privacy"], Admin = true, Evidence = TweakEvidence.Situational,
+            Title = Loc.T("PowerShell 7 telemetrisini kapat", "Turn off PowerShell 7 telemetry"),
+            Description = Loc.T("Makine düzeyinde POWERSHELL_TELEMETRY_OPTOUT=1 ortam değişkenini ekler. Yeni açılan programlar bunu görür; açık terminallerde yeniden başlatma gerekir. Yalnızca PowerShell 7 kuruluysa görünür.",
+                                "Adds the machine-level environment variable POWERSHELL_TELEMETRY_OPTOUT=1. Programs started afterwards see it; open terminals need a restart. Listed only when PowerShell 7 is installed."),
+            Present = ThirdParty.PwshPresent,
+            Detect = () => MachineEnv.Get("POWERSHELL_TELEMETRY_OPTOUT") == "1",
+            Apply = s => s.EnvVar("POWERSHELL_TELEMETRY_OPTOUT", "1"), Revert = s => s.EnvVar("POWERSHELL_TELEMETRY_OPTOUT", null),
+            CustomChanges = ["environment (machine) POWERSHELL_TELEMETRY_OPTOUT = 1"],
+        },
+        new()
+        {
+            Id = "thirdparty.dotnet", Category = "thirdparty", Presets = ["privacy"], Admin = true, Evidence = TweakEvidence.Situational,
+            Title = Loc.T(".NET CLI telemetrisini kapat", "Turn off .NET CLI telemetry"),
+            Description = Loc.T("Makine düzeyinde DOTNET_CLI_TELEMETRY_OPTOUT=1 ortam değişkenini ekler; dotnet komutu kullanım verisi göndermez. Yalnızca .NET SDK/çalışma zamanı kuruluysa görünür.",
+                                "Adds the machine-level environment variable DOTNET_CLI_TELEMETRY_OPTOUT=1 so the dotnet command sends no usage data. Listed only when .NET is installed."),
+            Present = ThirdParty.DotnetPresent,
+            Detect = () => MachineEnv.Get("DOTNET_CLI_TELEMETRY_OPTOUT") == "1",
+            Apply = s => s.EnvVar("DOTNET_CLI_TELEMETRY_OPTOUT", "1"), Revert = s => s.EnvVar("DOTNET_CLI_TELEMETRY_OPTOUT", null),
+            CustomChanges = ["environment (machine) DOTNET_CLI_TELEMETRY_OPTOUT = 1"],
+        },
+
+        // ============================================================ more updates
+        // Windows Update itself is never switched off here: skipping security patches is the worst trade a tweak can offer.
+        new()
+        {
+            Id = "update.deferfeature", Category = "updates", Admin = true, Risk = TweakRisk.Moderate, Evidence = TweakEvidence.Situational, Edition = "pro",
+            Title = Loc.T("Özellik güncellemelerini 365 gün ertele", "Delay feature updates by 365 days"),
+            Description = Loc.T("Yeni Windows sürümleri (ör. 24H2'den 25H2'ye) bilgisayarınıza yayınlandıktan 365 gün sonra sunulur; aylık güvenlik güncellemeleri normal şekilde gelmeye devam eder. İlke yalnızca Pro, Enterprise ve Education'da çalışır; Home bunu yok sayar (Home'da yalnızca Ayarlar'dan 35 güne kadar duraklatılabilir).",
+                                "New Windows versions (e.g. 24H2 to 25H2) are offered 365 days after they are released to your PC; monthly security updates keep arriving as usual. Only Pro, Enterprise and Education honor the policy; Home ignores it (Home can only pause updates for up to 35 days in Settings)."),
+            Tradeoff = Loc.T("Yeni özellikler ve düzeltmeler bir yıl geç gelir. Mevcut sürümünüz desteklendiği sürece güvenlik güncellemesi almaya devam eder.", "New features and fixes arrive a year late. Your current version keeps receiving security updates while it is supported."),
+            Ops = [D(WuPol, "DeferFeatureUpdates", 1, null), D(WuPol, "DeferFeatureUpdatesPeriodInDays", 365, null)],
+        },
+        new()
+        {
+            Id = "update.securityonly", Category = "updates", Admin = true, Risk = TweakRisk.Moderate, Evidence = TweakEvidence.Situational,
+            Title = Loc.T("Yalnızca güvenlik odaklı güncelleme", "Security-focused updates only"),
+            Description = Loc.T("Microsoft Windows 10/11 için artık \"yalnızca güvenlik\" güncellemesi sunmaz; her aylık güncelleme birikimlidir. Bu ayar önizleme (Insider) sürümlerine katılımı kapatır ve \"en yeni güncellemeleri hemen al\" seçeneğini kapatır; böylece yalnızca düzenli aylık güvenlik güncellemesi kendiliğinden kurulur. Windows Update kapatılmaz.",
+                                "Microsoft no longer offers \"security-only\" updates for Windows 10/11; every monthly update is cumulative. This setting turns off preview (Insider) build enrollment and the \"get the latest updates as soon as they are available\" option, so only the regular monthly security update installs on its own. Windows Update stays on."),
+            Ops =
+            [
+                D(WuPol, "ManagePreviewBuilds", 1, null), D(WuPol, "ManagePreviewBuildsPolicyValue", 0, null),
+                D(@"HKLM\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings", "IsContinuousInnovationOptedIn", 0, null),
+            ],
+        },
+
+        // ============================================================ OneDrive
+        new()
+        {
+            Id = "onedrive.uninstall", Category = "onedrive", Admin = true, Risk = TweakRisk.Advanced, Evidence = TweakEvidence.Situational, Restart = "explorer",
+            Title = Loc.T("OneDrive'ı kaldır ve yeniden kurulmasını engelle", "Uninstall OneDrive and keep it from coming back"),
+            Description = Loc.T("OneDrive eşitleme uygulamasını kaldırır (OneDriveSetup.exe /uninstall) ve yeni kullanıcı hesaplarının ilk oturumda OneDrive kurmasını sağlayan başlangıç girdisini siler. Geri alınabilir: kaldırılan OneDrive, Windows'taki kurulum dosyasıyla yeniden kurulur.",
+                                "Uninstalls the OneDrive sync app (OneDriveSetup.exe /uninstall) and removes the startup entry that makes new user accounts install OneDrive at first sign-in. Reversible: the uninstalled OneDrive is reinstalled with the setup file that ships with Windows."),
+            Warning = Loc.T("Yalnızca OneDrive bulutunda olan dosyalar bulutta kalır (onedrive.com'dan ulaşırsınız); bu bilgisayarda eşitlenmiş dosyalar kullanıcı klasörünüzde kalır ve silinmez. \"Yalnızca çevrimiçi\" (bulut simgeli) dosyaların bu bilgisayarda kopyası yoktur. Masaüstü/Belgeler/Resimler OneDrive'a yedekleniyorsa önce bu klasörlerin yerel kopyasını doğrulayın.",
+                            "Files that exist only in OneDrive's cloud stay in the cloud (reach them at onedrive.com); files already synced to this PC stay in your user folder and are not deleted. \"Online-only\" files (cloud icon) have no copy on this PC. If Desktop/Documents/Pictures are backed up to OneDrive, check their local copies first."),
+            Present = OneDriveOps.Present,
+            Detect = () => !OneDriveOps.Installed(),
+            Apply = OneDriveOps.Remove, Revert = OneDriveOps.Reinstall,
+            RuntimeWarning = OneDriveOps.KnownFolderWarning,
+            CustomChanges = ["OneDriveSetup.exe /uninstall", @"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OneDriveSetup (deleted)", @"Default user profile: ...\Run\OneDriveSetup (deleted)"],
+        },
     ];
 
     public static readonly (string Id, LText Title, LText Description)[] Presets =
@@ -510,19 +944,46 @@ public sealed class TweakService
     ];
 
     // ------------------------------------------------------------------ state
-    private bool Supported(TweakDef t) => _build >= t.MinBuild && (t.Service is null || ServiceOps.StartMode(t.Service) is not null);
+    private bool TaskOnly(TweakDef t) => t.Ops.Length == 0 && t.DynamicOps is null && t.Service is null && t.Detect is null && t.Apply is null && (t.Tasks.Length > 0 || t.DynamicTasks is not null);
+
+    private bool Supported(TweakDef t)
+    {
+        if (_build < t.MinBuild) return false;
+        if (t.Service is not null && ServiceOps.StartMode(t.Service) is null) return false;
+        if (!AssumePresent && t.Present is not null && !t.Present()) return false;
+        if (TaskOnly(t) && TasksPresent(t).Length == 0) return false; // none of its tasks exists on this Windows build
+        return true;
+    }
+
+    /// <summary>Whether the tweak applies to this Windows build and is present on this PC.</summary>
+    internal bool IsSupported(TweakDef t) => Supported(t);
+
+    private bool? TaskEnabled(string path)
+    {
+        long now = Environment.TickCount64;
+        lock (_taskCache)
+        {
+            if (_taskCache.TryGetValue(path, out var hit) && now - hit.At < 4000) return hit.Enabled;
+            var live = TaskSched.GetEnabled(path);
+            _taskCache[path] = (live, now);
+            return live;
+        }
+    }
+
+    private void ForgetTasks() { lock (_taskCache) _taskCache.Clear(); }
+
+    /// <summary>The tasks of a tweak that actually exist on this PC.</summary>
+    private string[] TasksPresent(TweakDef t) => [.. t.AllTasks().Where(x => TaskEnabled(x) is not null)];
 
     /// <returns>on | off | mixed | unsupported</returns>
     public string State(TweakDef t)
     {
         if (!Supported(t)) return "unsupported";
         if (t.Detect is not null) return t.Detect() switch { true => "on", false => "off", null => "unsupported" };
-        if (t.Service is not null) return ServiceOps.StartMode(t.Service) == "disabled" ? "on" : "off";
-        var ops = t.AllOps();
-        if (ops.Length == 0) return "unsupported";
-        int on = 0, off = 0;
-        foreach (var op in ops)
+        int on = 0, off = 0, total = 0;
+        foreach (var op in t.AllOps())
         {
+            total++;
             var live = Reg.Get(op.Path, op.Name, op.View);
             if (live is null) { if (op.MissingIsOn) on++; else off++; continue; }
             string encoded = RegState.Encode(live);
@@ -530,7 +991,15 @@ public sealed class TweakService
             else if (op.Off is not null && string.Equals(encoded, RegState.Encode(op.Off), StringComparison.OrdinalIgnoreCase)) off++;
             else if (op.Off is null) off++; // any other explicit value behaves like the default
         }
-        return on == ops.Length ? "on" : off == ops.Length ? "off" : "mixed";
+        if (t.Service is not null) { total++; if (ServiceOps.StartMode(t.Service) == "disabled") on++; else off++; }
+        foreach (var task in t.AllTasks())
+        {
+            if (TaskEnabled(task) is not bool enabled) continue; // a task that does not exist neither helps nor hurts
+            total++;
+            if (!enabled) on++; else off++;
+        }
+        if (total == 0) return "unsupported";
+        return on == total ? "on" : off == total ? "off" : "mixed";
     }
 
     private void Run(ChangeScope scope, TweakDef t, bool on)
@@ -544,34 +1013,56 @@ public sealed class TweakService
             else scope.RegSet(op.Path, op.Name, op.Kind, op.Off, op.View);
         }
         if (t.Service is not null) scope.Service(t.Service, on ? "disabled" : t.ServiceOff);
-        foreach (var task in t.Tasks) scope.Task(task, !on);
+        // Tasks that do not exist on this Windows build are skipped without a trace (no error, no warning).
+        foreach (var task in TasksPresent(t)) scope.Task(task, !on);
+        ForgetTasks();
+    }
+
+    private List<TweakDef> Resolve(string[] ids) =>
+        [.. ids.Select(id => _catalog.FirstOrDefault(t => t.Id == id) ?? throw RpcException.NotFound("Unknown tweak " + id)).Where(Supported)];
+
+    /// <summary>Strongest restart need among the tweaks: reboot, then sign out, then Explorer restart.</summary>
+    public static string RestartOf(IEnumerable<TweakDef> tweaks) =>
+        tweaks.Select(t => t.Restart).OrderByDescending(r => r switch { "reboot" => 3, "logoff" => 2, "explorer" => 1, _ => 0 }).DefaultIfEmpty("none").First();
+
+    /// <summary>
+    /// Applies (or restores) tweaks inside a journal scope owned by the caller, so several modules can share one undo entry.
+    /// Tweaks needing administrator rights are skipped (and returned) when this process is not elevated.
+    /// </summary>
+    internal List<string> ApplyInto(ChangeScope scope, IEnumerable<TweakDef> tweaks, bool on)
+    {
+        var skipped = new List<string>();
+        foreach (var t in tweaks)
+        {
+            if (t.Admin && !_elevated() && !scope.DryRun) { skipped.Add(t.Id); continue; }
+            Run(scope, t, on);
+        }
+        return skipped;
+    }
+
+    /// <summary>Remembers which tweaks OptiCore applied, so a Windows update that resets one can be noticed (drift).</summary>
+    internal void MarkApplied(IEnumerable<TweakDef> tweaks, bool on)
+    {
+        var applied = _store.Load(Path.Combine("tweaks", "applied.json"), () => new Dictionary<string, DateTime>());
+        foreach (var t in tweaks) { if (on) applied[t.Id] = DateTime.UtcNow; else applied.Remove(t.Id); }
+        _store.Save(Path.Combine("tweaks", "applied.json"), applied);
     }
 
     private object Apply(string[] ids, bool on, LText? title = null)
     {
-        var tweaks = ids.Select(id => _catalog.FirstOrDefault(t => t.Id == id) ?? throw RpcException.NotFound("Unknown tweak " + id)).Where(Supported).ToList();
+        var tweaks = Resolve(ids);
         if (tweaks.Count == 0) throw RpcException.Invalid("Nothing to apply");
-        if (tweaks.Any(t => t.Admin) && !Elevation.IsElevated && !_journal.DryRun && tweaks.All(t => t.Admin)) throw RpcException.Elevation();
+        if (tweaks.Any(t => t.Admin) && !_elevated() && !_journal.DryRun && tweaks.All(t => t.Admin)) throw RpcException.Elevation();
 
         using var scope = _journal.Begin("tweaks", title ?? (tweaks.Count == 1
             ? (on ? Loc.T("Uygulandı: {0}", "Applied: {0}") : Loc.T("Varsayılana döndürüldü: {0}", "Restored to default: {0}")).F(tweaks[0].Title)
             : (on ? Loc.T("{0} ayar uygulandı", "{0} tweaks applied") : Loc.T("{0} ayar varsayılana döndürüldü", "{0} tweaks restored to default")).F(tweaks.Count)), [.. tweaks.Select(t => t.Id)]);
-        var skipped = new List<string>();
-        foreach (var t in tweaks)
-        {
-            if (t.Admin && !Elevation.IsElevated && !scope.DryRun) { skipped.Add(t.Id); continue; }
-            Run(scope, t, on);
-        }
-        string restart = tweaks.Select(t => t.Restart).OrderByDescending(r => r switch { "reboot" => 3, "logoff" => 2, "explorer" => 1, _ => 0 }).First();
+        var skipped = ApplyInto(scope, tweaks, on);
+        string restart = RestartOf(tweaks);
         scope.Set.Restart = restart;
         var set = scope.Commit();
 
-        var applied = _store.Load(Path.Combine("tweaks", "applied.json"), () => new Dictionary<string, DateTime>());
-        if (!scope.DryRun)
-        {
-            foreach (var t in tweaks.Where(t => !skipped.Contains(t.Id))) { if (on) applied[t.Id] = DateTime.UtcNow; else applied.Remove(t.Id); }
-            _store.Save(Path.Combine("tweaks", "applied.json"), applied);
-        }
+        if (!scope.DryRun) MarkApplied(tweaks.Where(t => !skipped.Contains(t.Id)), on);
         return new { applied = set.Applied, failed = set.Failed, simulated = set.Simulated, restart, skippedForElevation = skipped, changeSet = set.Id };
     }
 
@@ -587,15 +1078,25 @@ public sealed class TweakService
         return [.. _catalog.Where(t => applied.ContainsKey(t.Id) && State(t) is "off" or "mixed")];
     }
 
+    /// <summary>The tweak's runtime caution, if any (computed from this PC).</summary>
+    public LText? WarningFor(TweakDef t) => t.RuntimeWarning?.Invoke();
+
     private object View(TweakDef t) => new
     {
-        t.Id, t.Category, t.Title, t.Description, t.Tradeoff, t.Risk, t.Evidence, t.Admin, t.Restart, t.Presets,
+        t.Id, t.Category, t.Title, t.Description, t.Tradeoff, t.Risk, t.Evidence, t.Admin, t.Restart, t.Edition,
+        // Presets never include a setting this edition would ignore.
+        presets = EffectiveHere(t) ? t.Presets : [],
         state = State(t),
+        effective = EffectiveHere(t),
+        warning = t.Warning,
+        runtimeWarning = t.RuntimeWarning?.Invoke(),
+        tasksMissing = t.AllTasks().Where(x => TaskEnabled(x) is null).ToList(),
         // Transparency: exactly what will be changed.
         changes = t.AllOps().Select(o => $"{o.Path}\\{o.Name} = {RegState.Encode(o.On)}")
             .Concat(t.Service is null ? [] : [$"service {t.Service} → disabled"])
-            .Concat(t.Tasks.Select(x => "task " + x + " → disabled"))
-            .Concat(t.Apply is null ? [] : [t.Id == "perf.hibernate" ? "powercfg /hibernate off" : t.Id == "explorer.classicmenu" ? ClassicMenu + "\\InprocServer32 (default) = \"\"" : "custom"]).ToList(),
+            .Concat(TasksPresent(t).Select(x => "task " + x + " → disabled"))
+            .Concat(t.CustomChanges)
+            .Concat(t.Apply is null || t.CustomChanges.Length > 0 ? [] : [t.Id == "perf.hibernate" ? "powercfg /hibernate off" : t.Id == "explorer.classicmenu" ? ClassicMenu + "\\InprocServer32 (default) = \"\"" : "custom"]).ToList(),
     };
 
     public IEnumerable<Finding> Findings()
@@ -617,9 +1118,10 @@ public sealed class TweakService
         rpc.On("tweaks.list", _ => new
         {
             items = _catalog.Where(Supported).Select(View).ToList(),
-            presets = Presets.Select(p => new { p.Id, p.Title, p.Description, count = _catalog.Count(t => Supported(t) && t.Presets.Contains(p.Id)) }).ToList(),
+            presets = Presets.Select(p => new { p.Id, p.Title, p.Description, count = _catalog.Count(t => Supported(t) && EffectiveHere(t) && t.Presets.Contains(p.Id)) }).ToList(),
             drift = Drifted().Select(t => t.Id).ToList(),
             build = _build,
+            edition = EditionClass, editionName = EditionName,
         });
         rpc.On("tweaks.apply", c => Apply(c.StrArr("ids"), c.Bool("on", true)));
         rpc.On("tweaks.preset", c =>
@@ -627,7 +1129,7 @@ public sealed class TweakService
             string id = c.Str("id");
             var preset = Presets.FirstOrDefault(p => p.Id == id);
             if (preset.Id is null) throw RpcException.NotFound("Unknown preset");
-            var ids = _catalog.Where(t => Supported(t) && t.Presets.Contains(id) && State(t) != "on").Select(t => t.Id).ToArray();
+            var ids = _catalog.Where(t => Supported(t) && EffectiveHere(t) && t.Presets.Contains(id) && State(t) != "on").Select(t => t.Id).ToArray();
             if (ids.Length == 0) return new { applied = 0, failed = 0, simulated = _journal.DryRun, restart = "none", skippedForElevation = Array.Empty<string>(), changeSet = (string?)null };
             return Apply(ids, true, Loc.T("Ön ayar uygulandı: {0}", "Preset applied: {0}").F(preset.Title));
         });

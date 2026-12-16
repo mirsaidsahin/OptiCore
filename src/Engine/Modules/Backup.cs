@@ -50,6 +50,10 @@ public sealed class BackupService(ChangeJournal journal, TweakService tweaks, Se
                             live = TaskSched.GetEnabled(e.Target) switch { true => "1", false => "0", _ => null };
                             status = live == e.After.GetValueOrDefault("enabled") ? "intact" : live is null ? "n/a" : "restored";
                             break;
+                        case "env.machine":
+                            live = MachineEnv.Get(e.Target);
+                            status = live == e.After.GetValueOrDefault("value") ? "intact" : live == e.Before.GetValueOrDefault("value") ? "restored" : "changed";
+                            break;
                         case "power.scheme":
                             live = PowerPlans.Active()?.ToString();
                             status = string.Equals(live, e.After.GetValueOrDefault("guid"), StringComparison.OrdinalIgnoreCase) ? "intact" : "changed";
@@ -131,6 +135,20 @@ public sealed class BackupService(ChangeJournal journal, TweakService tweaks, Se
     /// <summary>SPP\Clients entries look like <c>\\?\Volume{guid}\:(C%3A)</c>.</summary>
     internal static bool ProtectionCovers(IEnumerable<string> entries, string driveLetter) =>
         entries.Any(e => e.Contains($"({driveLetter}%3A)", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// Whether a restore point can be made right now, and why not: "ok", "simulated", "needs-admin" or "protection-off".
+    /// Used by the debloat levels, which must explain a skipped restore point instead of failing.
+    /// </summary>
+    internal string RestorePointReadiness()
+    {
+        if (journal.DryRun) return "simulated";
+        if (!Elevation.IsElevated) return "needs-admin";
+        return SystemProtectionOn() == false ? "protection-off" : "ok";
+    }
+
+    /// <summary>Creates a restore point (see <see cref="RestorePointReadiness"/> for the preconditions).</summary>
+    internal object CreateRestorePointNow(string description) => CreateRestorePoint(description);
 
     private object CreateRestorePoint(string description)
     {

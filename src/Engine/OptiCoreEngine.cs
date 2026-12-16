@@ -35,6 +35,7 @@ public sealed partial class OptiCoreEngine : IDisposable
     public CleanupService Cleanup { get; }
     public StartupService Startup { get; }
     public TweakService Tweaks { get; }
+    public DebloatService Debloat { get; }
     public BackupService Backup { get; }
     public SecurityService Security { get; }
     public PrivacyService Privacy { get; }
@@ -104,6 +105,8 @@ public sealed partial class OptiCoreEngine : IDisposable
         Diagnostics = new DiagnosticsService(Jobs, Journal);
         Diagnostics.Register(Rpc);
         Insights.AddSource("diagnostics", Diagnostics.Findings, slow: true);
+        Debloat = new DebloatService(Tweaks, Apps, Backup, Journal, Jobs);
+        Debloat.Register(Rpc);
         Apps.Register(Rpc);
         Drivers.Register(Rpc);
         Network.Register(Rpc);
